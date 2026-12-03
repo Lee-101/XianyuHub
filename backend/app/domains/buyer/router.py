@@ -3,7 +3,7 @@ import csv
 import io
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -17,8 +17,7 @@ from sqlalchemy import func, select
 from app.core.deps import CurrentUser, SessionDep
 from app.core.events import Topics, bus
 from app.core.pagination import set_total
-from app.domains.account.channel import anon_paused, fallback_account, with_fallback
-from app.domains.account.models import XyAccount
+from app.domains.account.channel import anon_paused
 from app.domains.account.service import get_account_for
 from app.domains.buyer import scheduling
 from app.domains.buyer import watch as watch_service
@@ -46,7 +45,7 @@ from app.domains.buyer.models import (
 )
 from app.domains.buyer.pipeline import load_seller_profile, run_task, task_lock, upsert_market_item
 from app.goofish.dto import QUICK_FILTERS, ItemDetail, SearchQuery
-from app.goofish.errors import GoofishError, RiskBlockedError, RiskControlError
+from app.goofish.errors import GoofishError, RateLimitedError, RiskBlockedError, RiskControlError, SessionExpiredError
 from app.goofish.gateway import account_key
 from app.intelligence.llm import LLMError, LLMUnavailable, get_llm
 from app.intelligence.pricing import deal_label, market_stats
@@ -84,11 +83,17 @@ class TaskIn(BaseModel):
     @field_validator("cron")
     @classmethod
     def _cron(cls, v: str) -> str:
-        if not croniter.is_valid(v):
-            raise ValueError("cron 表达式无效")
         fields = v.split()
-        if fields[0] in ("*", "*/1", "*/2", "*/3", "*/4"):
-            raise ValueError("执行频率过高（间隔至少 5 分钟），容易触发风控")
+        if len(fields) != 5 or not croniter.is_valid(v):
+            raise ValueError("cron 表达式无效（仅支持标准 5 段格式）")
+        # 通过真实触发序列检查相邻最小间隔，防止 0-59 / 0,1 等绕过字段前缀判断
+        it = croniter(v, datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+        prev = it.get_next(datetime)
+        for _ in range(60):
+            nxt = it.get_next(datetime)
+            if (nxt - prev).total_seconds() < 300:
+                raise ValueError("执行频率过高（间隔至少 5 分钟），容易触发风控")
+            prev = nxt
         return v
 
 
@@ -248,6 +253,15 @@ async def trigger_task(task_id: int, user: CurrentUser, session: SessionDep) -> 
     task = await _own_task(session, user, task_id)
     if task_lock(task.id).locked():
         raise HTTPException(status.HTTP_409_CONFLICT, "任务正在运行")
+    if task.account_id is None and anon_paused():
+        left = _cooldown_left(None)
+        raise HTTPException(
+            status.HTTP_423_LOCKED,
+            "匿名通道暂停保护中。请等待保护结束，或在编辑任务的「搜索账号」中明确选择店铺号。",
+            headers={"Retry-After": str(left)} if left else None,
+        )
+    if task.account_id is not None:
+        await get_account_for(session, user, task.account_id)
     waiting = task.retry_at is not None
     if task.paused_reason or waiting:
         if task.paused_reason:
@@ -257,9 +271,7 @@ async def trigger_task(task_id: int, user: CurrentUser, session: SessionDep) -> 
     if waiting:  # 手动立即搜索：取消排队中的退避重试
         scheduling.sync_task(task)
         await bus.publish(Topics.BUYER_TASK_CHANGED, {"task_id": task.id})
-    # 手动搜索与实时搜货一致：匿名通道受限时这一次改用绑定的账号（不改任务设置）
-    via = await fallback_account(session, user) if task.account_id is None and anon_paused() else None
-    bg = asyncio.create_task(run_task(task.id, account_id=via.id if via else None, manual=True))
+    bg = asyncio.create_task(run_task(task.id, manual=True))
     _background.add(bg)
     bg.add_done_callback(_background.discard)
     return {"started": True}
@@ -429,11 +441,20 @@ def _channel_name(account_id: int | None) -> str:
     return "匿名通道" if account_id is None else "该账号"
 
 
+def _needs_verification(account_id: int | None) -> bool:
+    guard = get_runtime().gateway.guard
+    return account_id is not None and guard.runtime(account_key(account_id)).state == "circuit_open"
+
+
 @contextmanager
 def _goofish_errors(action: str, account_id: int | None = None) -> Iterator[None]:
     try:
         yield
     except RiskBlockedError as e:
+        if e.state == "need_login":
+            raise HTTPException(status.HTTP_423_LOCKED, "闲鱼账号需重新登录，请到账号配置处理") from e
+        if e.state == "circuit_open" and account_id is not None:
+            raise HTTPException(status.HTTP_423_LOCKED, "该账号暂停保护中，请在闲鱼 App 检查账号安全") from e
         left = math.ceil(e.retry_after or 0)
         headers = {"Retry-After": str(left)} if left else None
         tail = f"，约 {max(1, math.ceil(left / 60))} 分钟后自动恢复" if left else ""
@@ -441,46 +462,30 @@ def _goofish_errors(action: str, account_id: int | None = None) -> Iterator[None
             status.HTTP_423_LOCKED, f"{_channel_name(account_id)}暂停保护中{tail}", headers=headers
         ) from e
     except RiskControlError as e:
+        if _needs_verification(account_id):
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "闲鱼要求该账号进行安全验证，请在闲鱼 App 检查") from e
         left = _cooldown_left(account_id)
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             f"闲鱼临时限制了{_channel_name(account_id)}的请求，已自动暂停约 {max(1, math.ceil(left / 60))} 分钟，到时再试",
             headers={"Retry-After": str(left)} if left else None,
         ) from e
+    except SessionExpiredError as e:
+        raise HTTPException(status.HTTP_423_LOCKED, "闲鱼账号需重新登录，请到账号配置处理") from e
+    except RateLimitedError as e:
+        left = _cooldown_left(account_id)
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"闲鱼限制了{_channel_name(account_id)}的请求频率，请稍后再试",
+            headers={"Retry-After": str(left)} if left else None,
+        ) from e
     except GoofishError as e:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"{action}失败：{e}") from e
 
 
-async def _goofish_call[T](
-    session,  # noqa: ANN001
-    user,  # noqa: ANN001
-    account_id: int | None,
-    action: str,
-    fn: Callable[[int | None], Awaitable[T]],
-    *,
-    fallback: bool = True,
-) -> tuple[T, XyAccount | None]:
-    """页面上手动触发的闲鱼请求：匿名受限时静默改用绑定的账号（见 account.channel）。
-    返回 (结果, 代为请求的账号)；失败时按最后实际使用的通道给出提示。"""
-    tried: list[int | None] = []
-
-    async def run(aid: int | None) -> T:
-        tried.append(aid)
-        return await fn(aid)
-
-    try:
-        return await with_fallback(session, user, account_id, run, fallback=fallback)
-    except GoofishError as e:
-        with _goofish_errors(action, tried[-1] if tried else account_id):
-            raise e
-
-
-async def _fetch_detail(session, user, item_id: str, account_id: int | None) -> ItemDetail:  # noqa: ANN001
-    gateway = get_runtime().gateway
-    detail, _ = await _goofish_call(
-        session, user, account_id, "获取商品详情", lambda aid: gateway.get_item_detail(item_id, account_id=aid)
-    )
-    return detail
+async def _fetch_detail(item_id: str, account_id: int | None) -> ItemDetail:
+    with _goofish_errors("获取商品详情", account_id):
+        return await get_runtime().gateway.get_item_detail(item_id, account_id=account_id)
 
 
 async def _save_detail(session, detail: ItemDetail) -> MarketItemRecord:  # noqa: ANN001
@@ -509,7 +514,6 @@ async def live_search(
     free_shipping: bool = False,
     quick_filters: str = Query(default="", max_length=300, description="逗号分隔，取值见 QUICK_FILTERS"),
     account_id: int | None = None,
-    fallback: bool = Query(default=True, description="未指定账号时：匿名通道受限则改用绑定的账号搜索"),
 ) -> dict[str, Any]:
     if account_id is not None:
         await get_account_for(session, user, account_id)
@@ -530,24 +534,16 @@ async def live_search(
         quick_filters=quick,
     )
     gateway = get_runtime().gateway
-    res, used = await _goofish_call(
-        session,
-        user,
-        account_id,
-        "搜索",
-        lambda aid: gateway.search_items(query, account_id=aid),
-        fallback=fallback,
-    )
+    with _goofish_errors("搜索", account_id):
+        res = await gateway.search_items(query, account_id=account_id, browser_fallback=False)
     # 入市场商品库：给商品分析提供同类价格样本与价格走势
     for item in res.items:
         await upsert_market_item(session, item)
     await session.commit()
     out = res.model_dump()
-    out["channel"] = (
-        {"type": "account", "account_id": used.id, "name": used.nickname or used.remark or used.unb, "fallback": True}
-        if used
-        else {"type": "account" if account_id else "anonymous", "account_id": account_id, "fallback": False}
-    )
+    out["channel"] = {
+        "type": "account" if account_id is not None else "anonymous", "account_id": account_id, "fallback": False,
+    }
     return out
 
 
@@ -557,17 +553,12 @@ async def search_status(user: CurrentUser, session: SessionDep, account_id: int 
     if account_id is not None:
         await get_account_for(session, user, account_id)
     rt = get_runtime().gateway.guard.runtime(account_key(account_id))
-    fallback = await fallback_account(session, user) if account_id is None and anon_paused() else None
     return {
         "state": rt.state,
         "cooldown_seconds": _cooldown_left(account_id),
         "strikes": rt.strikes,
         # 账号被要求滑块 / 安全验证：要去闲鱼完成验证后在账号页解除，等待不会自动恢复
-        "needs_verify": account_id is not None and rt.state == "circuit_open",
-        # 匿名通道受限时，手动搜索会改用的账号
-        "fallback_account": {"id": fallback.id, "name": fallback.nickname or fallback.remark or fallback.unb}
-        if fallback
-        else None,
+        "needs_verify": _needs_verification(account_id),
     }
 
 
@@ -580,7 +571,7 @@ async def get_item_detail(
 ) -> dict[str, Any]:
     if account_id is not None:
         await get_account_for(session, user, account_id)
-    detail = await _fetch_detail(session, user, item_id, account_id)
+    detail = await _fetch_detail(item_id, account_id)
     await _save_detail(session, detail)
     return detail.model_dump()
 
@@ -626,7 +617,7 @@ async def _item_analysis(
     rec = await session.get(MarketItemRecord, item_id)
     if rec is None or rec.detail_fetched_at is None:
         try:
-            rec = await _save_detail(session, await _fetch_detail(session, user, item_id, account_id))
+            rec = await _save_detail(session, await _fetch_detail(item_id, account_id))
         except HTTPException:
             if rec is None:
                 raise
@@ -670,7 +661,6 @@ async def _own_insight(session, user, item_id: str) -> ItemInsightRecord | None:
 
 async def _seller_analysis(
     session,  # noqa: ANN001
-    user,  # noqa: ANN001
     rec: MarketItemRecord,
     *,
     account_id: int | None,
@@ -680,16 +670,15 @@ async def _seller_analysis(
 ) -> SellerAnalysis:
     if not (rec.seller_id or "").isdigit():
         # 搜索结果只有加密卖家 ID，补一次详情拿到数字 ID
-        detail = await _fetch_detail(session, user, rec.item_id, account_id)
+        detail = await _fetch_detail(rec.item_id, account_id)
         rec = await _save_detail(session, detail)
         sold_cnt = sold_cnt if sold_cnt is not None else detail.seller.sold_cnt
         ip_location = ip_location or detail.seller.ip_location
     seller_id = rec.seller_id
     if not seller_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "未获取到卖家信息")
-    profile, _ = await _goofish_call(
-        session, user, account_id, "获取卖家主页", lambda aid: load_seller_profile(seller_id, aid, refresh=refresh)
-    )
+    with _goofish_errors("获取卖家主页", account_id):
+        profile = await load_seller_profile(seller_id, account_id, refresh=refresh)
     cached = await session.get(SellerProfileCache, seller_id)
     analysis = analyze_seller(
         profile,
@@ -735,9 +724,9 @@ async def seller_analysis(
         await get_account_for(session, user, account_id)
     rec = await session.get(MarketItemRecord, item_id)
     if rec is None:
-        rec = await _save_detail(session, await _fetch_detail(session, user, item_id, account_id))
+        rec = await _save_detail(session, await _fetch_detail(item_id, account_id))
     return await _seller_analysis(
-        session, user, rec, account_id=account_id, refresh=refresh, ip_location=ip_location, sold_cnt=sold_cnt
+        session, rec, account_id=account_id, refresh=refresh, ip_location=ip_location, sold_cnt=sold_cnt
     )
 
 
@@ -781,7 +770,7 @@ async def item_insight(item_id: str, body: InsightIn, user: CurrentUser, session
     seller = None
     if rec.seller_id:
         seller = await _seller_analysis(
-            session, user, rec, account_id=body.account_id, ip_location=body.ip_location, sold_cnt=body.sold_cnt
+            session, rec, account_id=body.account_id, ip_location=body.ip_location, sold_cnt=body.sold_cnt
         )
     criteria = (await _own_task(session, user, body.task_id)).criteria if body.task_id else ""
     try:
@@ -907,7 +896,7 @@ async def create_watch(body: WatchIn, user: CurrentUser, session: SessionDep) ->
     if exists is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "这件商品已经在价格监控中")
     # 立即查一次详情：确认商品可访问，并记录加入时的价格作为降幅基准
-    detail = await _fetch_detail(session, user, item_id, body.account_id)
+    detail = await _fetch_detail(item_id, body.account_id)
     if watch_service.ended_reason(detail):
         raise HTTPException(422, f"该商品当前不在售（{detail.status}），无法监控")
     data = body.model_dump(exclude={"item"})
@@ -972,9 +961,8 @@ async def delete_watch(watch_id: int, user: CurrentUser, session: SessionDep) ->
 @router.post("/watches/{watch_id}/check", response_model=WatchOut)
 async def check_watch_now(watch_id: int, user: CurrentUser, session: SessionDep) -> WatchOut:
     watch = await _own_watch(session, user, watch_id)
-    w, _ = await _goofish_call(
-        session, user, watch.account_id, "获取商品详情", lambda aid: watch_service.check_watch(watch_id, aid)
-    )
+    with _goofish_errors("获取商品详情", watch.account_id):
+        w = await watch_service.check_watch(watch_id)
     if w is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "监控不存在")
     return _watch_out(w)

@@ -114,7 +114,7 @@ export const sourceMap: Record<string, { label: string; type: TagType; cls: stri
   system: { label: '系统', type: 'info', cls: 'src-system' },
 }
 
-export const roleMap: Record<string, string> = { admin: '管理员', operator: '运营', member: '成员' }
+export const roleMap: Record<string, string> = { admin: '管理员', operator: '运营', member: '成员', staff: '店铺成员' }
 
 export const notifyEventMap: Record<string, string> = {
   item_recommended: '选品推荐',

@@ -34,10 +34,13 @@ import {
   type NotifyMeta,
 } from '@/api/notify'
 import ConnectorIcon from '@/components/ConnectorIcon.vue'
+import DesktopNotificationSettings from '@/components/DesktopNotificationSettings.vue'
 import { useMobile } from '@/composables/useMobile'
+import { useAuthStore } from '@/stores/auth'
 import { notifyEventMap, notifyTypeMap } from '@/utils/format'
 
 const isMobile = useMobile()
+const auth = useAuthStore()
 const meta = ref<NotifyMeta>({ types: {}, optional: {}, events: [] })
 const channels = ref<Channel[]>([])
 const loading = ref(false)
@@ -243,7 +246,7 @@ async function load() {
     loading.value = false
   }
 }
-onMounted(load)
+onMounted(() => { if (!auth.isStaff) void load() })
 
 // ---------------------------------------------------------------- 编辑 & 测试弹窗状态
 type FieldKind = 'string' | 'number' | 'boolean' | 'json'
@@ -586,7 +589,7 @@ async function remove(c: Channel) {
       </div>
 
       <!-- 分段页签切换（居中对齐） -->
-      <nav class="tabs" aria-label="通知视图">
+      <nav v-if="!auth.isStaff" class="tabs" aria-label="通知视图">
         <button
           type="button"
           class="tab"
@@ -610,12 +613,15 @@ async function remove(c: Channel) {
       </nav>
 
       <!-- 右侧标准工具栏 -->
-      <div class="toolbar">
+      <div v-if="!auth.isStaff" class="toolbar">
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
         <el-button type="primary" :icon="Plus" @click="openCreateCustom">自定义连接器</el-button>
       </div>
     </div>
 
+    <DesktopNotificationSettings />
+
+    <template v-if="!auth.isStaff">
     <!-- 2. 筛选条（仅在市场 Tab 下展示：左侧分类 Chip，右侧统一搜索输入框） -->
     <div v-if="activeTab === 'market'" class="market-filter-bar">
       <div class="cat-chips-row">
@@ -980,6 +986,7 @@ async function remove(c: Channel) {
         </div>
       </template>
     </el-dialog>
+    </template>
   </div>
 </template>
 

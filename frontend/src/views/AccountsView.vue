@@ -418,7 +418,7 @@ async function pollReLoginQr() {
       await load()
       return
     }
-    if (['EXPIRED', 'CANCELED', 'ERROR'].includes(res.status)) {
+    if (['EXPIRED', 'CANCELED', 'ERROR', 'NEED_VERIFY'].includes(res.status)) {
       return
     }
     const nextDelay = res.status === 'SCANED' ? 1000 : 2000
@@ -607,7 +607,7 @@ async function openGrants(a: Account) {
 const grantOptions = computed(() => {
   const granted = new Set(grant.list.map((g) => g.user_id))
   return grant.users
-    .filter((u) => u.id !== grant.account?.owner_id && !granted.has(u.id))
+    .filter((u) => u.role !== 'staff' && u.id !== grant.account?.owner_id && !granted.has(u.id))
     .map((u) => ({
       ...u,
       disabled: u.role === 'admin' || !u.is_active,
@@ -1246,7 +1246,7 @@ onBeforeUnmount(() => {
         <el-table v-loading="grant.loading" :data="grant.list" size="small" empty-text="尚未授权给其他用户" max-height="360">
           <el-table-column label="用户" prop="username" min-width="140" />
           <el-table-column label="角色" width="100">
-            <template #default="{ row }"><el-tag size="small" type="info">{{ roleMap[row.role] || row.role }}</el-tag></template>
+            <template #default="{ row }"><el-tag size="small" type="info">{{ row.store_role === 'support' ? '客服' : row.store_role === 'operations' ? '运营' : roleMap[row.role] || row.role }}</el-tag></template>
           </el-table-column>
           <el-table-column label="操作" width="100">
             <template #default="{ row }">
@@ -1592,16 +1592,16 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   font-size: 11px;
-  background: #ffffff;
+  background: var(--xh-card);
   border: 1px solid var(--xh-border, #e2e8f0);
   border-radius: 6px;
   padding: 1px 7px;
-  color: #475569;
+  color: var(--xh-text-2);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 .acc-id-chip .chip-label {
-  color: #94a3b8;
+  color: var(--xh-disabled);
   font-weight: 600;
   font-size: 10px;
 }
@@ -1667,7 +1667,7 @@ onBeforeUnmount(() => {
 }
 
 .seg-nav-item.active {
-  background: #ffffff;
+  background: var(--xh-card);
   color: var(--xh-text, #0f172a);
   font-weight: 600;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -1695,7 +1695,7 @@ onBeforeUnmount(() => {
 .qr-frame-box {
   position: relative;
   padding: 10px;
-  background: #ffffff;
+  background: var(--xh-card);
   border: 1px solid var(--xh-border, #e2e8f0);
   border-radius: 14px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.05);
@@ -1852,7 +1852,7 @@ onBeforeUnmount(() => {
 }
 
 .custom-cookie-textarea :deep(.el-textarea__inner:focus) {
-  background: #ffffff;
+  background: var(--xh-card);
   border-color: var(--xh-primary, #1e9e6a);
   box-shadow: 0 0 0 3px rgba(30, 158, 106, 0.12);
 }

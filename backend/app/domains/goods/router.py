@@ -10,14 +10,25 @@ from sqlalchemy import select, update
 
 from app.core.deps import CurrentUser, SessionDep
 from app.core.uploads import read_limited, sniff_image
+from app.domains.account.access import staff_route
 from app.domains.account.channel import with_fallback
 from app.domains.account.service import accessible_account_ids, get_account_for
 from app.domains.goods import service
 from app.domains.goods.ai_listing import Strategy, generate_listing
 from app.domains.goods.models import DraftStatus, MyItem, PublishDraftRecord
+from app.domains.operations.models import OperationsCandidate
 from app.domains.order.models import CardPool
 from app.domains.system.audit import record_audit
-from app.goofish.errors import GoofishError, RiskBlockedError, VerificationRequiredError
+from app.goofish.errors import (
+    GoofishError,
+    ImageUploadRejectedError,
+    PolishLimitError,
+    RateLimitedError,
+    RiskBlockedError,
+    RiskControlError,
+    SessionExpiredError,
+    VerificationRequiredError,
+)
 from app.goofish.publish import ItemLocation, ShippingMode
 from app.intelligence.llm import LLMError, LLMUnavailable, get_llm
 from app.runtime import get_runtime
@@ -27,6 +38,16 @@ _background: set[asyncio.Task] = set()
 
 
 def goofish_http_error(e: Exception) -> HTTPException:
+    if isinstance(e, SessionExpiredError) or isinstance(e, RiskBlockedError) and e.state == "need_login":
+        return HTTPException(status.HTTP_423_LOCKED, "闲鱼账号需重新登录，请到账号配置处理")
+    if isinstance(e, ImageUploadRejectedError):
+        return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e))
+    if isinstance(e, PolishLimitError):
+        return HTTPException(status.HTTP_409_CONFLICT, str(e))
+    if isinstance(e, RateLimitedError):
+        return HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "闲鱼限制了请求频率，请稍后再试")
+    if isinstance(e, RiskControlError):
+        return HTTPException(status.HTTP_423_LOCKED, "闲鱼要求安全验证，请在闲鱼 App 检查账号状态")
     if isinstance(e, RiskBlockedError):
         return HTTPException(status.HTTP_423_LOCKED, f"账号风控保护中：{e}")
     return HTTPException(status.HTTP_502_BAD_GATEWAY, f"闲鱼接口错误：{e}")
@@ -151,7 +172,7 @@ async def _own_item(session, user, item_pk: int) -> MyItem:
 
 # ---------------------------------------------------------------- 商品
 @router.post("/accounts/{account_id}/sync")
-async def sync(account_id: int, user: CurrentUser, session: SessionDep) -> dict[str, int]:
+async def sync(account_id: int, user: CurrentUser, session: SessionDep) -> dict[str, int | bool]:
     await get_account_for(session, user, account_id)
     try:
         return await service.sync_items(account_id)
@@ -160,6 +181,7 @@ async def sync(account_id: int, user: CurrentUser, session: SessionDep) -> dict[
 
 
 @router.get("/items", response_model=list[ItemOut])
+@staff_route("operations")
 async def list_items(
     user: CurrentUser,
     session: SessionDep,
@@ -486,6 +508,15 @@ async def create_draft(body: DraftIn, user: CurrentUser, session: SessionDep) ->
     return d
 
 
+@router.get("/drafts/{draft_id}", response_model=DraftOut)
+async def get_draft(draft_id: int, user: CurrentUser, session: SessionDep) -> PublishDraftRecord:
+    draft = await session.get(PublishDraftRecord, draft_id)
+    if draft is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "草稿不存在")
+    await get_account_for(session, user, draft.account_id)
+    return draft
+
+
 @router.put("/drafts/{draft_id}", response_model=DraftOut)
 async def update_draft(draft_id: int, body: DraftIn, user: CurrentUser, session: SessionDep) -> PublishDraftRecord:
     d = await session.get(PublishDraftRecord, draft_id)
@@ -494,6 +525,8 @@ async def update_draft(draft_id: int, body: DraftIn, user: CurrentUser, session:
     await get_account_for(session, user, d.account_id)
     if body.account_id != d.account_id:
         await get_account_for(session, user, body.account_id)  # 换发布账号：新账号也必须有权限
+        if await session.scalar(select(OperationsCandidate.id).where(OperationsCandidate.draft_id == draft_id).limit(1)):
+            raise HTTPException(status.HTTP_409_CONFLICT, "候选草稿须发布到原候选的店铺")
     if d.status in (DraftStatus.PUBLISHING, DraftStatus.PUBLISHED, DraftStatus.UNKNOWN):
         raise HTTPException(status.HTTP_409_CONFLICT, "已发布的草稿不能修改")
     if body.delivery_setup:

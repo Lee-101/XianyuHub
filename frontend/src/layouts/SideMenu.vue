@@ -12,6 +12,7 @@ import {
   MagicStick,
   Message,
   Operation,
+  Reading,
   Setting,
   SetUp,
   Tickets,
@@ -32,16 +33,22 @@ const unreadCount = computed(() => realtime.totalUnread)
 // 有账号掉登录 / 被限制 / 消息断线时在「账号配置」上标红点：否则卖家要等发现没自动回复才知道
 const accounts = useAccountsStore()
 const auth = useAuthStore()
-const accountAlerts = computed(() => accounts.attention.length)
+const accountAlerts = computed(() => (auth.isStaff ? 0 : accounts.attention.length))
 let healthTimer: number | undefined
 onMounted(() => {
+  if (auth.isStaff) return
   accounts.refreshHealth()
   healthTimer = window.setInterval(() => accounts.refreshHealth(), 60_000)
 })
 onBeforeUnmount(() => window.clearInterval(healthTimer))
 
+const showSellerOps = computed(() => (auth.isStaff ? auth.canOperate : prefs.showSeller))
+const showSellerSupport = computed(() => (auth.isStaff ? auth.canSupport : prefs.showSeller))
+const showOperationsCenter = computed(() => (auth.isStaff ? auth.canOperate : prefs.showSeller && auth.canOperate))
+
 const activeMenu = computed(() => {
   if (props.active.startsWith('/radar')) return '/radar/smart'
+  if (props.active.startsWith('/operations/')) return '/operations'
   return props.active
 })
 </script>
@@ -51,74 +58,79 @@ const activeMenu = computed(() => {
     class="side-menu"
     :default-active="activeMenu"
     :collapse="collapsed"
-    :default-openeds="['goods', 'orders']"
+    :default-openeds="['trade', 'operations']"
     router
   >
-    <!-- 核心业务区 -->
-    <el-menu-item index="/dashboard">
+    <!-- 高频直达区 -->
+    <el-menu-item v-if="!auth.isStaff" index="/dashboard">
       <el-icon class="menu-icon-primary"><DataBoard /></el-icon>
       <template #title><span>总览</span></template>
     </el-menu-item>
 
-    <!-- 选品雷达（统一工作台入口） -->
-    <el-menu-item v-if="prefs.showBuyer" index="/radar/smart">
+    <el-menu-item v-if="showSellerSupport" index="/messages/inbox">
+      <el-icon class="menu-icon-primary"><ChatDotRound /></el-icon>
+      <template #title>
+        <div class="menu-item-row">
+          <span>在线消息</span>
+          <el-badge v-if="unreadCount > 0" :value="unreadCount" :max="99" class="unread-badge" />
+        </div>
+      </template>
+    </el-menu-item>
+
+    <el-menu-item v-if="prefs.showBuyer && !auth.isStaff" index="/radar/smart">
       <el-icon class="menu-icon-primary"><Aim /></el-icon>
       <template #title><span>选品雷达</span></template>
     </el-menu-item>
 
-    <!-- 商品中心 -->
-    <el-sub-menu v-if="prefs.showSeller" index="goods">
+    <!-- 商品与订单 -->
+    <el-sub-menu v-if="showSellerOps" index="trade">
       <template #title>
         <el-icon class="menu-icon-primary"><Goods /></el-icon>
-        <span>商品中心</span>
+        <span>商品与订单</span>
       </template>
       <el-menu-item index="/goods/items">
         <el-icon class="sub-icon"><List /></el-icon>
         <template #title><span>商品管理</span></template>
       </el-menu-item>
-      <el-menu-item index="/goods/publish">
+      <el-menu-item v-if="!auth.isStaff" index="/goods/publish">
         <el-icon class="sub-icon"><Upload /></el-icon>
         <template #title><span>发布商品</span></template>
       </el-menu-item>
-    </el-sub-menu>
-
-    <!-- 订单发货 -->
-    <el-sub-menu v-if="prefs.showSeller" index="orders">
-      <template #title>
-        <el-icon class="menu-icon-primary"><Tickets /></el-icon>
-        <span>订单发货</span>
-      </template>
       <el-menu-item index="/orders/list">
         <el-icon class="sub-icon"><Document /></el-icon>
         <template #title><span>订单管理</span></template>
       </el-menu-item>
+    </el-sub-menu>
+
+    <!-- 自动化 -->
+    <el-sub-menu v-if="!auth.isStaff && prefs.showSeller" index="automation">
+      <template #title>
+        <el-icon class="menu-icon-primary"><Lightning /></el-icon>
+        <span>自动化</span>
+      </template>
+      <el-menu-item index="/messages/rules">
+        <el-icon class="sub-icon"><Operation /></el-icon>
+        <template #title><span>自动回复</span></template>
+      </el-menu-item>
       <el-menu-item index="/orders/cards">
-        <el-icon class="sub-icon"><Lightning /></el-icon>
+        <el-icon class="sub-icon"><Tickets /></el-icon>
         <template #title><span>自动发货</span></template>
       </el-menu-item>
     </el-sub-menu>
 
-    <!-- 消息中心 -->
-    <el-sub-menu v-if="prefs.showSeller" index="messages">
+    <!-- 运营中心 -->
+    <el-sub-menu v-if="showOperationsCenter" index="operations">
       <template #title>
-        <el-icon class="menu-icon-primary"><ChatDotRound /></el-icon>
-        <span class="sub-menu-title-row">
-          <span>消息中心</span>
-          <span v-if="unreadCount > 0" class="menu-dot-badge" />
-        </span>
+        <el-icon class="menu-icon-primary"><Reading /></el-icon>
+        <span>运营中心</span>
       </template>
-      <el-menu-item index="/messages/inbox">
-        <el-icon class="sub-icon"><Message /></el-icon>
-        <template #title>
-          <div class="menu-item-row">
-            <span>在线消息</span>
-            <el-badge v-if="unreadCount > 0" :value="unreadCount" :max="99" class="unread-badge" />
-          </div>
-        </template>
+      <el-menu-item index="/operations-workbench">
+        <el-icon class="sub-icon"><SetUp /></el-icon>
+        <template #title><span>运营工作台</span></template>
       </el-menu-item>
-      <el-menu-item index="/messages/rules">
-        <el-icon class="sub-icon"><Operation /></el-icon>
-        <template #title><span>自动回复</span></template>
+      <el-menu-item index="/operations">
+        <el-icon class="sub-icon"><Message /></el-icon>
+        <template #title><span>运营知识库</span></template>
       </el-menu-item>
     </el-sub-menu>
 
@@ -131,7 +143,7 @@ const activeMenu = computed(() => {
           <span v-if="accountAlerts > 0" class="menu-dot-badge" />
         </span>
       </template>
-      <el-menu-item index="/accounts">
+      <el-menu-item v-if="!auth.isStaff" index="/accounts">
         <el-icon class="sub-icon"><User /></el-icon>
         <template #title>
           <div class="menu-item-row" :title="accountAlerts ? `${accountAlerts} 个账号需要处理` : undefined">
@@ -140,13 +152,13 @@ const activeMenu = computed(() => {
           </div>
         </template>
       </el-menu-item>
+      <el-menu-item v-if="auth.canSupport || auth.canOperate" index="/notify">
+        <el-icon class="sub-icon"><Bell /></el-icon>
+        <template #title><span>通知设置</span></template>
+      </el-menu-item>
       <el-menu-item v-if="auth.isAdmin" index="/llm">
         <el-icon class="sub-icon"><MagicStick /></el-icon>
         <template #title><span>模型配置</span></template>
-      </el-menu-item>
-      <el-menu-item index="/notify">
-        <el-icon class="sub-icon"><Bell /></el-icon>
-        <template #title><span>通知设置</span></template>
       </el-menu-item>
       <el-menu-item index="/system">
         <el-icon class="sub-icon"><SetUp /></el-icon>

@@ -114,7 +114,7 @@ export interface BlacklistEntry {
   created_at: string
 }
 
-export const listOrders = (params: { account_id?: number; status?: string; q?: string; limit?: number; offset?: number }) =>
+export const listOrders = (params: { account_id?: number; order_pk?: number; item_id?: string; status?: string; q?: string; limit?: number; offset?: number }) =>
   http.get<Order[]>('/orders', { params }).then(toPaged)
 export const getOrder = (id: number) =>
   http.get<{ order: Order; deliveries: DeliveryRecord[] }>(`/orders/${id}`).then((r) => r.data)

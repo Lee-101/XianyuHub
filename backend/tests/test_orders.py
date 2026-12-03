@@ -1,6 +1,9 @@
+import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 import respx
 from sqlalchemy import select
 
@@ -16,12 +19,48 @@ DETAIL_PAID = {
     "components": [
         {"render": "orderInfoVO", "data": {"itemInfo": {"itemId": "900", "price": "19.9", "skuInfo": "套餐:月卡"}}},
         {"render": "orderStatusVO", "data": {"orderStatusInfo": {"title": "等待卖家发货"}}},
-    ]
+    ],
+    "buyerId": BUYER,
 }
 
 
 def ok(data):
     return httpx.Response(200, json={"ret": ["SUCCESS::ok"], "data": data})
+
+
+@respx.mock
+async def test_delivery_api_preserves_structured_body():
+    route = respx.post("https://delivery.example/order").mock(
+        return_value=httpx.Response(200, json={"data": {"content": "fixture"}})
+    )
+    nickname = '店主 "小鱼"\\n海边\n二店'
+    order = Order(order_id="123", buyer_nick=nickname, quantity=2)
+    cfg = {
+        "url": "https://delivery.example/order",
+        "body": {"buyer": "{buyer_name}", "items": [{"quantity": "{quantity}", "active": True}], "note": None},
+        "result_path": "data.content",
+    }
+    assert await order_service.call_delivery_api(cfg, order, allow_private=True) == "fixture"
+    assert json.loads(route.calls[0].request.content) == {
+        "buyer": nickname, "items": [{"quantity": "2", "active": True}], "note": None,
+    }
+
+
+@respx.mock
+async def test_delivery_api_bounds_total_request_time_and_rejects_nonfinite_timeout():
+    async def stall(_request):
+        await asyncio.Event().wait()
+
+    route = respx.post("https://delivery.example/order").mock(side_effect=stall)
+    order = Order(order_id="123", quantity=1)
+    cfg = {"url": "https://delivery.example/order", "timeout": "NaN"}
+    with pytest.raises(order_service.DeliveryError, match="有限数值"):
+        await order_service.call_delivery_api(cfg, order, allow_private=True)
+    assert not route.called
+
+    cfg["timeout"] = 0
+    with pytest.raises(order_service.DeliveryError, match="1 秒"):
+        await order_service.call_delivery_api(cfg, order, allow_private=True)
 
 
 async def setup_delivery(client, account_id, *, cards: str, max_per_buyer: int = 0, mode: str = "send_then_confirm"):
@@ -55,9 +94,14 @@ def mock_trade(detail=DETAIL_PAID, consign_ok=True):
     return consign
 
 
-async def paid(account_id, order_id):
+def mock_order_status(title):
+    detail = {"components": [{"render": "orderStatusVO", "data": {"orderStatusInfo": {"title": title}}}]}
+    respx.post(url__regex=r".*trade\.order\.detail.*").mock(return_value=ok(detail))
+
+
+async def paid(account_id, order_id, timestamp=None):
     event = chat("[我已付款，等待你发货]", is_system=True, notice=SystemNotice.PAID, order_id=order_id)
-    event.created_at = datetime.now(UTC)
+    event.created_at = timestamp or datetime.now(UTC)
     await receive(account_id, event)
 
 
@@ -117,8 +161,8 @@ async def test_unconfirmed_paid_notice_is_not_delivered(admin_client, im):  # no
     )
     await receive(account_id, chat("在吗"))
     await paid(account_id, "4123456789012")
-    order = (await admin_client.get("/api/v1/orders")).json()[0]
-    assert order["status"] == "pending_pay" and len(fake.sent) == 0
+    assert (await admin_client.get("/api/v1/orders")).json() == []
+    assert len(fake.sent) == 0
 
 
 def test_real_paid_detail_text_maps_to_paid():
@@ -126,6 +170,95 @@ def test_real_paid_detail_text_maps_to_paid():
 
     assert map_status("买家已付款，请尽快发货") == OrderStatus.PAID  # 实测订单详情文案
     assert map_status("买家已付款，退款中") == OrderStatus.REFUNDING
+    assert map_status("等待卖家发货，退款中") == OrderStatus.REFUNDING
+
+
+@pytest.mark.parametrize("value", [True, "true", "TRUE"])
+def test_sold_list_honors_platform_refund_flag(value):
+    from app.goofish.parsers.trade import OrderStatus, parse_sold_list
+
+    orders, _ = parse_sold_list({"module": {"items": [{"commonData": {
+        "orderId": "refund-fixture", "orderStatus": "等待卖家发货", "inRefund": value,
+    }}]}})
+    assert orders[0].status == OrderStatus.REFUNDING
+
+
+async def test_reading_orders_does_not_reconcile_platform_labels(admin_client, im):  # noqa: F811
+    account_id, _ = im
+    async with session_factory()() as s:
+        order = Order(account_id=account_id, order_id="readonly", remote_status="等待卖家发货")
+        s.add(order)
+        await s.commit()
+        order_pk = order.id
+
+    rows = (await admin_client.get("/api/v1/orders")).json()
+    detail = (await admin_client.get(f"/api/v1/orders/{order_pk}")).json()["order"]
+    assert rows[0]["status"] == detail["status"] == OrderState.PENDING_PAY
+    async with session_factory()() as s:
+        order = await s.get(Order, order_pk)
+        assert order.status == OrderState.PENDING_PAY and order.paid_at is None and order.delivered_at is None
+
+
+@respx.mock
+async def test_nonpayment_notice_requires_matching_verified_order_state(admin_client, im):  # noqa: F811
+    account_id, _ = im
+    await admin_client.patch(f"/api/v1/accounts/{account_id}", json={"settings": {"auto_rate": True}})
+    rate = respx.post(url__regex=r".*idle\.rate\.create.*").mock(return_value=ok({}))
+    async with session_factory()() as s:
+        order = Order(account_id=account_id, order_id="receipt-fixture", buyer_id=BUYER, status=OrderState.DELIVERED)
+        s.add(order)
+        await s.commit()
+        order_pk = order.id
+    mock_order_status("等待买家收货")
+    await _notice(account_id, order.order_id, SystemNotice.RECEIVED)
+    assert (await admin_client.get("/api/v1/orders")).json()[0]["status"] == OrderState.DELIVERED
+    assert not rate.called
+
+    mock_order_status("交易成功")
+    await order_service.on_order_event({
+        "account_id": account_id, "order_id": order.order_id, "notice": SystemNotice.RECEIVED,
+        "buyer_id": "other-buyer", "cid": "other-thread",
+    })
+    assert (await admin_client.get("/api/v1/orders")).json()[0]["status"] == OrderState.DELIVERED
+    assert not rate.called
+    await _notice(account_id, order.order_id, SystemNotice.RECEIVED)
+    async with session_factory()() as s:
+        assert (await s.get(Order, order_pk)).status == OrderState.COMPLETED
+    assert rate.call_count == 1
+
+
+@respx.mock
+async def test_sold_list_payment_waits_for_detail_and_rechecks_refunds(admin_client, im):  # noqa: F811
+    account_id, fake = im
+    await setup_delivery(admin_client, account_id, cards="TEST-ONLY")
+    await receive(account_id, chat("你好"))
+    respx.post(url__regex=r".*merchant\.sold\.get.*").mock(return_value=ok({"module": {"items": [{
+        "commonData": {"orderId": "detail-required", "orderStatus": "等待卖家发货", "itemId": "900"},
+        "buyerInfoVO": {"buyerId": BUYER},
+    }]}}))
+    respx.post(url__regex=r".*trade\.order\.detail.*").mock(return_value=httpx.Response(502))
+    assert (await order_service.sync_orders(account_id))["paid"] == 0
+    assert (await admin_client.get("/api/v1/orders")).json()[0]["status"] == OrderState.PENDING_PAY
+    assert fake.sent == []
+    mock_order_status("退款中")
+    assert (await order_service.sync_orders(account_id))["paid"] == 0
+    assert (await admin_client.get("/api/v1/orders")).json()[0]["status"] == OrderState.REFUNDING
+    assert fake.sent == []
+    assert await _stock(admin_client) == {"available": 1, "locked": 0, "used": 0}
+
+
+@respx.mock
+async def test_verified_payment_waits_for_buyer_before_delivery(admin_client, im):  # noqa: F811
+    account_id, fake = im
+    await setup_delivery(admin_client, account_id, cards="TEST-ONLY", mode="confirm_then_send")
+    await receive(account_id, chat("你好"))
+    consign = mock_trade(detail={"components": DETAIL_PAID["components"]})
+    await paid(account_id, "payment-without-buyer")
+    order = (await admin_client.get("/api/v1/orders")).json()[0]
+    assert order["status"] == OrderState.PAID and order["buyer_id"] is None
+    assert "买家尚未核实" in order["fail_reason"]
+    assert not consign.called and fake.sent == []
+    assert await _stock(admin_client) == {"available": 1, "locked": 0, "used": 0}
 
 
 @respx.mock
@@ -241,7 +374,7 @@ async def test_sync_without_payment_event_does_not_invent_actual_payment_time(ad
         session.add(order)
         await session.commit()
         order_pk = order.id
-    await order_service.handle_paid(order_pk, confirmed=True)
+    await order_service.handle_paid(order_pk)
     async with session_factory()() as session:
         order = await session.get(Order, order_pk)
         assert order.paid_at is not None  # 保留观察时间供履约提醒使用。
@@ -348,6 +481,59 @@ async def _notice(account_id, order_id, notice):
 
 
 @respx.mock
+async def test_desktop_order_alerts_follow_verified_committed_changes(admin_client, im, monkeypatch):  # noqa: F811
+    account_id, _ = im
+    observed = []
+
+    async def capture(event, data, *, account_id):
+        if event != "order":
+            return
+        assert account_id == data["account_id"]
+        async with session_factory()() as s:
+            assert (await s.get(Order, data["id"])).status == data["status"]
+        observed.append((data["status"], data["desktop"]))
+
+    monkeypatch.setattr(order_service.hub, "publish", capture)
+    for label, notice, expected in [
+        ("待付款", SystemNotice.ORDER_CREATED, OrderState.PENDING_PAY),
+        ("等待卖家发货", SystemNotice.PAID, OrderState.PAID),
+        ("退款中", SystemNotice.REFUND, OrderState.REFUNDING),
+        ("退款成功", SystemNotice.REFUND, OrderState.REFUNDED),
+    ]:
+        mock_order_status(label)
+        await _notice(account_id, "desktop-fixture", notice)
+        await _notice(account_id, "desktop-fixture", notice)
+        await asyncio.gather(*tuple(order_service._push_tasks))
+        assert observed[-1] == (expected, True)
+    assert len(observed) == 4
+
+    respx.post(url__regex=r".*merchant\.sold\.get.*").mock(return_value=ok({"module": {"items": [
+        {"commonData": {"orderId": "historical-refund-fixture", "orderStatus": "退款成功"}},
+    ]}}))
+    await order_service.sync_orders(account_id)
+    await asyncio.gather(*tuple(order_service._push_tasks))
+    assert observed[-1] == (OrderState.REFUNDED, False)
+
+
+async def test_rollback_drops_queued_order_alert(admin_client, im, monkeypatch):  # noqa: F811
+    account_id, _ = im
+    observed = []
+
+    async def capture(*args, **kwargs):
+        observed.append(args)
+
+    monkeypatch.setattr(order_service.hub, "publish", capture)
+    async with session_factory()() as s:
+        order, _ = await order_service.upsert_order(s, account_id, "rollback-alert-fixture")
+        await s.commit()
+        assert await order_service.transition(s, order, OrderState.REFUNDING)
+        await s.rollback()
+        await s.commit()
+    await asyncio.gather(*tuple(order_service._push_tasks))
+    assert not observed
+
+
+@respx.mock
 async def test_order_closed_before_send_stops_delivery_and_frees_card(admin_client, im, monkeypatch):  # noqa: F811
     # 发货延迟期间订单被关闭：不能再把卡密发出去，卡密退回库存
     account_id, fake = im
@@ -357,6 +543,7 @@ async def test_order_closed_before_send_stops_delivery_and_frees_card(admin_clie
     real_status = order_service._order_status
 
     async def closed_meanwhile(order_pk):
+        mock_order_status("交易关闭")
         await _notice(account_id, "4400107", SystemNotice.CLOSED)
         return await real_status(order_pk)
 
@@ -378,6 +565,7 @@ async def test_refund_after_send_keeps_card_and_does_not_confirm(admin_client, i
 
     async def send_then_refund(*args):
         await real_send(*args)
+        mock_order_status("退款中")
         await _notice(account_id, "4400108", SystemNotice.REFUND)
 
     fake.send_text = send_then_refund
@@ -386,6 +574,7 @@ async def test_refund_after_send_keeps_card_and_does_not_confirm(admin_client, i
     assert order["status"] == "refunding" and len(fake.sent) == 1 and not consign.called
     assert await _stock(admin_client) == {"available": 1, "locked": 1, "used": 0}
     # 退款完成 / 关闭也不会把已发出的卡密退回库存
+    mock_order_status("交易关闭")
     await _notice(account_id, "4400108", SystemNotice.CLOSED)
     assert (await _stock(admin_client))["available"] == 1
 
@@ -400,6 +589,7 @@ async def test_refund_during_last_step_is_not_overwritten(admin_client, im):  # 
 
     async def send_then_refund(*args):
         await real_send(*args)
+        mock_order_status("退款中")
         await _notice(account_id, "4400109", SystemNotice.REFUND)
 
     fake.send_text = send_then_refund
@@ -443,7 +633,8 @@ async def test_buyer_limit_holds_under_concurrent_payments(admin_client, im):  #
     await setup_delivery(admin_client, account_id, cards="C1\nC2", max_per_buyer=1)
     mock_trade()
     await receive(account_id, chat("在吗"))
-    await asyncio.gather(paid(account_id, "4400105"), paid(account_id, "4400106"))
+    timestamp = datetime.now(UTC)
+    await asyncio.gather(paid(account_id, "4400105", timestamp), paid(account_id, "4400106", timestamp))
     statuses = sorted(o["status"] for o in (await admin_client.get("/api/v1/orders")).json())
     assert statuses == ["delivered", "risk_hold"] and len(fake.sent) == 1
 
@@ -457,7 +648,9 @@ def _detail(status: str):
 
 
 def _mock_relist_publish(new_id: str = "990001"):
-    respx.get(url__regex=r"https://img\.example\.com/.*").mock(return_value=httpx.Response(200, content=b"img"))
+    respx.get(url__regex=r"https://img\.example\.com/.*").mock(
+        return_value=httpx.Response(200, content=b"\x89PNG\r\n\x1a\n" + b"0" * 100)
+    )
     upload = respx.post("https://stream-upload.goofish.com/api/upload.api").mock(
         return_value=httpx.Response(200, json={"object": {"url": "https://img.alicdn.com/n.jpg", "pix": "8x6"}})
     )
@@ -493,6 +686,7 @@ async def test_sold_out_item_is_relisted_with_its_delivery_binding(admin_client,
     await _run_relist(monkeypatch)
 
     assert publish.call_count == 1 and upload.call_count == 2  # 原商品两张图都带上
+    assert all(b"Content-Type: image/png" in call.request.content for call in upload.calls)
     sent = dict(httpx.QueryParams(publish.calls[0].request.content.decode()))["data"]
     assert "MacBook Air M1" in sent
     bindings = {x["item_id"]: x for x in (await admin_client.get("/api/v1/cards/bindings")).json()}

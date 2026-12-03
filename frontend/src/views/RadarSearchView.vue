@@ -1,20 +1,22 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowDown, Bell, Check, Close, Grid, List, MagicStick, Search, TopRight, Upload } from '@element-plus/icons-vue'
+import { ArrowDown, Bell, Check, Close, Grid, List, MagicStick, Plus, Search, TopRight, Upload } from '@element-plus/icons-vue'
 import {
   createTask,
   emptyTask,
   liveSearch,
   QUICK_FILTERS,
   searchStatus,
-  type SearchPage,
   type LiveSearchQuery,
   type SearchItem,
 } from '@/api/buyer'
+import { createCandidate } from '@/api/operations'
 import { notifyError } from '@/api/http'
 import { useAccountsStore } from '@/stores/accounts'
+import { useAuthStore } from '@/stores/auth'
+import { usePrefsStore } from '@/stores/prefs'
 import { useKeepScroll } from '@/composables/useKeepScroll'
 import ItemCard, { type CardItem, type CardMenuItem } from '@/components/ItemCard.vue'
 import ItemDrawer, { type DrawerItem } from '@/components/ItemDrawer.vue'
@@ -28,6 +30,10 @@ useKeepScroll()
 const route = useRoute()
 const router = useRouter()
 const accounts = useAccountsStore()
+const auth = useAuthStore()
+const prefs = usePrefsStore()
+const canAddCandidate = computed(() => prefs.showSeller && auth.canOperate)
+const addingCandidateId = ref('')
 
 // 视图模式：卡片网格 vs 紧凑列表
 const viewMode = ref<'grid' | 'list'>('grid')
@@ -159,12 +165,7 @@ const searchError = ref('')
 // 闲鱼限流后的暂停保护：显示真实剩余时间，到点再试
 const cooldown = ref(0)
 const needsVerify = ref(false)
-// 「自动」通道：匿名受限时手动搜索改用的账号（来自状态接口），以及最近一次搜索实际用的通道
-const fallbackAccount = ref<{ id: number; name: string } | null>(null)
-const usedChannel = ref<SearchPage['channel'] | null>(null)
-const fallbackName = computed(() =>
-  usedChannel.value?.fallback ? usedChannel.value.name : searchForm.account_id === 0 ? fallbackAccount.value?.name : '',
-)
+const channelBlocked = computed(() => needsVerify.value || cooldown.value > 0)
 let cooldownTimer: number | undefined
 function startCooldown(seconds: number) {
   cooldown.value = Math.max(0, Math.round(seconds))
@@ -176,7 +177,28 @@ function startCooldown(seconds: number) {
     }, 1000)
   }
 }
-onBeforeUnmount(() => window.clearInterval(cooldownTimer))
+let isActive = true
+let searchSeq = 0
+let lastSearchTime = 0
+let filterDebounceTimer: number | undefined
+let paceTimer: number | undefined
+
+function cancelPendingSearch() {
+  searchSeq++
+  window.clearTimeout(filterDebounceTimer)
+  window.clearTimeout(paceTimer)
+  window.clearInterval(cooldownTimer)
+  loading.value = false
+}
+
+onDeactivated(() => {
+  isActive = false
+  cancelPendingSearch()
+})
+onBeforeUnmount(() => {
+  isActive = false
+  cancelPendingSearch()
+})
 const cooldownText = computed(() => {
   const m = Math.floor(cooldown.value / 60)
   const s = cooldown.value % 60
@@ -184,37 +206,58 @@ const cooldownText = computed(() => {
 })
 const channelAccountId = () => (searchForm.account_id > 0 ? searchForm.account_id : null)
 async function refreshChannelStatus() {
+  const id = channelAccountId()
   try {
-    const st = await searchStatus(channelAccountId())
+    const st = await searchStatus(id)
+    if (!isActive || id !== channelAccountId()) return
     needsVerify.value = st.needs_verify
-    fallbackAccount.value = st.fallback_account
     startCooldown(st.cooldown_seconds)
   } catch {
     /* 静默 */
   }
 }
 
-let lastSearchTime = 0
-let filterDebounceTimer: number | undefined
+function onChannelChange() {
+  searchSeq++
+  window.clearTimeout(filterDebounceTimer)
+  window.clearTimeout(paceTimer)
+  loading.value = false
+  needsVerify.value = false
+  startCooldown(0)
+  searchError.value = ''
+  items.value = []
+  searched.value = false
+  hasMore.value = false
+  searchForm.page = 1
+  void refreshChannelStatus()
+}
 
 async function doSearch(page = 1) {
+  if (!isActive || loading.value || channelBlocked.value) return
   const kw = searchForm.keyword.trim()
   if (!kw) {
     ElMessage.warning('请输入搜索关键词')
     return
   }
+  const seq = ++searchSeq
   lastQueryQ = kw
+  loading.value = true
 
   // 智能降速保护：如果两次搜索发起间隔小于 1.8 秒，自动平滑缓冲，模拟真人操作节奏，降低触发平台风控几率
   const now = Date.now()
   const timeSinceLast = now - lastSearchTime
   if (timeSinceLast < 1800) {
-    await new Promise((resolve) => setTimeout(resolve, 1800 - timeSinceLast))
+    await new Promise<void>((resolve) => {
+      paceTimer = window.setTimeout(resolve, 1800 - timeSinceLast)
+    })
+  }
+  if (!isActive || seq !== searchSeq || route.path !== '/radar/search') {
+    if (seq === searchSeq) loading.value = false
+    return
   }
   lastSearchTime = Date.now()
 
   searchForm.page = page
-  loading.value = true
   searchError.value = ''
   searched.value = true
   try {
@@ -230,25 +273,23 @@ async function doSearch(page = 1) {
       personal_only: searchForm.personal_only,
       free_shipping: searchForm.free_shipping,
       quick_filters: quickExtra.value.join(',') || undefined,
-      account_id: searchForm.account_id > 0 ? searchForm.account_id : null,
-      fallback: searchForm.account_id !== -1,
+      account_id: channelAccountId(),
     })
+    if (!isActive || seq !== searchSeq || route.path !== '/radar/search') return
     items.value = res.items || []
-    usedChannel.value = res.channel || null
-    if (res.channel?.fallback) refreshChannelStatus()
     hasMore.value = !!res.has_more
     // 顺便把参数同步到 URL，方便刷新与分享
     router.replace({ query: { q: kw, sort: searchForm.sort } })
   } catch (e: unknown) {
+    if (!isActive || seq !== searchSeq) return
     items.value = []
-    usedChannel.value = null
     const err = e as { response?: { data?: { detail?: string }; headers?: Record<string, string> }; message?: string }
     searchError.value = err.response?.data?.detail || err.message || '搜索失败，请稍后重试'
     const retry = Number(err.response?.headers?.['retry-after'] || 0)
     if (retry > 0) startCooldown(retry)
     if ([423, 429].includes((e as { response?: { status?: number } }).response?.status || 0)) refreshChannelStatus()
   } finally {
-    loading.value = false
+    if (seq === searchSeq) loading.value = false
   }
 }
 
@@ -274,7 +315,6 @@ function resetFilters() {
   searchForm.publish_days = 0
   searchForm.personal_only = false
   searchForm.free_shipping = false
-  searchForm.account_id = 0
   searchForm.sort = 'default'
   quickExtra.value = []
   region.province = null
@@ -378,6 +418,30 @@ function watchPrice(it: SearchItem) {
   router.push({ path: '/radar/watch', query: { add: it.item_id, title: it.title, price: it.price ?? undefined } })
 }
 
+async function addToCandidate(it: SearchItem) {
+  if (addingCandidateId.value) return
+  addingCandidateId.value = it.item_id
+  const accountId = channelAccountId() ?? (accounts.list.length === 1 ? accounts.list[0].id : null)
+  try {
+    await createCandidate({
+      account_id: accountId,
+      title: (it.title || `雷达样本 ${it.item_id}`).slice(0, 120),
+      stage: 'candidate',
+      supplier: '',
+      price_cents: it.price != null ? Math.round(it.price * 100) : null,
+      cost_cents: null,
+      shipping_cents: null,
+      extras_cents: null,
+      next_step: `来自实时搜货（参考商品 #${it.item_id}），待核验货源与成本`,
+    })
+    ElMessage.success('已加入选品候选，可在「运营中心 → 运营工作台」查看')
+  } catch (e) {
+    notifyError(e, '加入选品候选失败')
+  } finally {
+    addingCandidateId.value = ''
+  }
+}
+
 let lastQueryQ: string | null = null
 
 function checkRouteQuery() {
@@ -399,6 +463,7 @@ onMounted(() => {
 })
 
 onActivated(() => {
+  isActive = true
   refreshChannelStatus()
   checkRouteQuery()
 })
@@ -423,7 +488,14 @@ onActivated(() => {
           placeholder="搜索闲鱼商品，例如：iPhone 15、MacBook Air M1"
           @keyup.enter="doSearch(1)"
         />
-        <el-button size="large" type="primary" :loading="loading" @click="doSearch(1)">搜索</el-button>
+        <el-select
+          v-model="searchForm.account_id" size="large" class="channel" aria-label="请求通道"
+          :disabled="loading" @change="onChannelChange"
+        >
+          <el-option :value="0" label="请求通道：匿名" />
+          <el-option v-for="a in accounts.list" :key="a.id" :value="a.id" :label="`请求通道：${a.nickname || a.remark || a.unb}`" />
+        </el-select>
+        <el-button size="large" type="primary" :loading="loading" :disabled="channelBlocked" @click="doSearch(1)">搜索</el-button>
       </div>
       <div class="hot">
         <span class="hot-label">热门</span>
@@ -525,17 +597,15 @@ onActivated(() => {
     <!-- 结果 -->
     <div v-loading="loading" class="results">
       <el-alert v-if="needsVerify" type="error" show-icon :closable="false" class="cooldown">
-        <template #title>闲鱼要求该账号完成安全验证，验证前这个账号无法搜索</template>
+        <template #title>该店铺号暂停搜索，请在闲鱼 App 检查账号安全</template>
         <div class="error-tip">
-          到「账号配置」点该账号的「打开验证页面」，在闲鱼完成滑块 / 安全验证后点「我已完成验证」。也可以先把「请求通道」切回匿名通道。
+          如果闲鱼 App 提示验证，请按平台提示完成，再回「账号配置」确认。验证链接打不开时，可直接在 App 的安全中心查看。
         </div>
       </el-alert>
-      <!-- 「自动」通道下匿名受限会静默改用账号，只有确实没法搜时才提示 -->
-      <el-alert v-else-if="cooldown > 0 && !fallbackName" type="warning" show-icon :closable="false" class="cooldown">
+      <el-alert v-else-if="cooldown > 0" type="warning" show-icon :closable="false" class="cooldown">
         <template #title>闲鱼临时限制了{{ searchForm.account_id > 0 ? '该账号' : '匿名通道' }}的搜索，{{ cooldownText }}后可以再试</template>
         <div class="error-tip">
-          这是闲鱼的频率保护，系统已自动暂停这个通道，到点后再搜即可；连续被限制时暂停时间会逐步加长。
-          如果到点后仍被限制，说明闲鱼限制的是你当前网络的 IP，可以换个网络（如手机热点）或在「账号配置」绑定闲鱼账号后用账号搜索。
+          {{ searchForm.account_id > 0 ? '请等待保护结束后手动重试。' : '请等待保护结束，或在「请求通道」中明确选择店铺号后手动搜索。' }}
         </div>
       </el-alert>
       <el-alert v-else-if="searchError" type="error" show-icon :closable="false">
@@ -550,11 +620,6 @@ onActivated(() => {
           <el-tooltip content="两次搜索之间自动保持温和节奏，降低触发闲鱼频控的概率">
             <span class="pacing">智能控频</span>
           </el-tooltip>
-          <el-select v-model="searchForm.account_id" size="small" class="channel" @change="refreshChannelStatus(); debouncedFilterSearch()">
-            <el-option :value="0" label="请求通道：自动（匿名优先，受限时用账号）" />
-            <el-option :value="-1" label="请求通道：仅匿名" />
-            <el-option v-for="a in accounts.list" :key="a.id" :value="a.id" :label="`请求通道：${a.nickname || a.remark || a.unb}`" />
-          </el-select>
           <el-button-group size="small">
             <el-button :type="viewMode === 'grid' ? 'primary' : 'default'" :icon="Grid" aria-label="网格视图" @click="viewMode = 'grid'" />
             <el-button :type="viewMode === 'list' ? 'primary' : 'default'" :icon="List" aria-label="列表视图" @click="viewMode = 'list'" />
@@ -644,7 +709,15 @@ onActivated(() => {
     >
       <template #actions>
         <el-button v-if="detail.item" :icon="Bell" @click="watchPrice(detail.item)">添加到监控</el-button>
-        <el-button v-if="detail.item" :icon="Upload" @click="quickResell(detail.item)">转手发品</el-button>
+        <el-button
+          v-if="detail.item && canAddCandidate"
+          :icon="Plus"
+          :loading="addingCandidateId === detail.item.item_id"
+          @click="addToCandidate(detail.item)"
+        >
+          加入选品候选
+        </el-button>
+        <el-button v-if="detail.item && prefs.showSeller" :icon="Upload" @click="quickResell(detail.item)">转手发品</el-button>
       </template>
     </ItemDrawer>
 
@@ -1038,7 +1111,7 @@ onActivated(() => {
   cursor: help;
 }
 .channel {
-  width: 260px;
+  flex: 0 0 210px;
 }
 .grid {
   display: grid;
@@ -1138,7 +1211,13 @@ onActivated(() => {
     margin-left: 0;
   }
   .channel {
-    width: 150px;
+    flex: 1 1 auto;
+  }
+  .search-row {
+    flex-wrap: wrap;
+  }
+  .search-row > .el-input {
+    flex-basis: 100%;
   }
   .grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

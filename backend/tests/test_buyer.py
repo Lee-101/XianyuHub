@@ -2,7 +2,7 @@ import asyncio
 
 import httpx
 import respx
-from sqlalchemy import select
+from sqlalchemy import Text, inspect, select
 
 from app.core.db import session_factory
 from app.domains.buyer.models import MarketItemRecord, PriceSnapshot, TaskResult
@@ -320,6 +320,33 @@ async def test_live_search_and_item_detail(admin_client):
 
 
 @respx.mock
+async def test_live_search_preserves_long_market_titles_and_urls(admin_client):
+    search = load("search_response.json")["data"]
+    main = search["resultList"][0]["data"]["item"]["main"]
+    title = "商品描述" * 80
+    link = "https://www.goofish.com/item?id=900000000001&params=" + "a" * 600
+    image = "https://example.com/image?params=" + "b" * 600
+    main["exContent"].update(title=title, picUrl=image)
+    main["targetUrl"] = link
+    mock_market(search)
+
+    response = await admin_client.get("/api/v1/buyer/search", params={"keyword": "样品"})
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert len(items) == 2
+    assert (items[0]["title"], items[0]["link"], items[0]["image_url"]) == (title, link, image)
+
+    async with session_factory()() as session:
+        record = await session.get(MarketItemRecord, "900000000001")
+        assert record is not None
+        assert (record.title, record.link, record.image_url) == (title, link, image)
+        connection = await session.connection()
+        columns = await connection.run_sync(lambda conn: inspect(conn).get_columns("market_items"))
+        column_types = {column["name"]: column["type"] for column in columns}
+        assert all(isinstance(column_types[name], Text) for name in ("title", "link", "image_url"))
+
+
+@respx.mock
 async def test_search_rate_limit_reports_real_cooldown(admin_client):
     respx.post(url__regex=r".*mtop\.gaia.*").mock(
         return_value=httpx.Response(200, json={"ret": ["SUCCESS"], "data": {}}, headers={"set-cookie": "_m_h5_tk=a_1"})
@@ -343,11 +370,32 @@ async def test_search_rate_limit_reports_real_cooldown(admin_client):
 
 
 @respx.mock
-async def test_manual_search_falls_back_to_account_when_anonymous_is_limited(admin_client):
+async def test_search_traffic_limit_is_not_a_generic_bad_gateway(admin_client):
+    respx.post(url__regex=r".*mtop\.gaia.*").mock(
+        return_value=httpx.Response(200, json={"ret": ["SUCCESS"], "data": {}}, headers={"set-cookie": "_m_h5_tk=a_1"})
+    )
+    search = respx.post(url__regex=r".*idlemtopsearch.*").mock(
+        return_value=httpx.Response(200, json={"ret": ["FAIL_SYS_TRAFFIC_LIMIT"], "data": {}})
+    )
+    limited = await admin_client.get("/api/v1/buyer/search?keyword=iphone")
+    assert limited.status_code == 429 and int(limited.headers["retry-after"]) > 0
+    blocked = await admin_client.get("/api/v1/buyer/search?keyword=iphone")
+    assert blocked.status_code == 423 and search.call_count == 1
+
+
+@respx.mock
+async def test_radar_requires_an_explicit_account_when_anonymous_is_limited(admin_client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.domains.buyer.router import _background
+    from app.runtime import get_runtime
     from tests.test_accounts import COOKIES, mock_probe
 
     mock_probe()
     acc = (await admin_client.post("/api/v1/accounts/import", json={"cookies": COOKIES})).json()
+    gateway = get_runtime().gateway
+    browser = AsyncMock()
+    monkeypatch.setattr(gateway, "browser", browser)
     respx.post(url__regex=r".*mtop\.gaia.*").mock(
         return_value=httpx.Response(200, json={"ret": ["SUCCESS"], "data": {}}, headers={"set-cookie": "_m_h5_tk=a_1"})
     )
@@ -363,22 +411,16 @@ async def test_manual_search_falls_back_to_account_when_anonymous_is_limited(adm
 
     respx.post(url__regex=r".*idlemtopsearch.*").mock(side_effect=handler)
 
+    # 即使旧版前端传 fallback=true，首次受限也只请求匿名通道。
+    r = await admin_client.get("/api/v1/buyer/search?keyword=iphone&fallback=true")
+    assert r.status_code == 429 and calls == {"anon": 1, "acc": 0}
+    browser.search.assert_not_awaited()
+    state = (await admin_client.get("/api/v1/buyer/search/status")).json()
+    assert state["cooldown_seconds"] > 0 and "fallback_account" not in state
     r = await admin_client.get("/api/v1/buyer/search?keyword=iphone")
-    assert r.status_code == 200, r.text
-    ch = r.json()["channel"]
-    assert ch == {"type": "account", "account_id": acc["id"], "name": ch["name"], "fallback": True} and ch["name"]
-    assert calls == {"anon": 1, "acc": 1} and len(r.json()["items"]) == 2
-    assert (await admin_client.get("/api/v1/buyer/search/status")).json()["fallback_account"]["id"] == acc["id"]
+    assert r.status_code == 423 and calls == {"anon": 1, "acc": 0}
 
-    # 匿名通道仍在暂停：直接用账号，不再试探匿名通道（以免延长闲鱼的限制）
-    r = await admin_client.get("/api/v1/buyer/search?keyword=iphone")
-    assert r.status_code == 200 and calls == {"anon": 1, "acc": 2}
-
-    # 仅匿名：不借用账号
-    r = await admin_client.get("/api/v1/buyer/search?keyword=iphone&fallback=false")
-    assert r.status_code == 423 and calls["acc"] == 2
-
-    # 商品详情 / 商品分析 / 商家分析同样静默改用账号
+    # 雷达详情及价格监控不会把匿名请求转到店铺号。
     detail_calls = {"anon": 0, "acc": 0}
 
     def detail_handler(request):
@@ -388,29 +430,37 @@ async def test_manual_search_falls_back_to_account_when_anonymous_is_limited(adm
 
     respx.post(url__regex=r".*mtop\.taobao\.idle\.pc\.detail.*").mock(side_effect=detail_handler)
     r = await admin_client.get("/api/v1/buyer/items/900000000001/detail")
-    assert r.status_code == 200, r.text
-    assert detail_calls == {"anon": 0, "acc": 1}
+    assert r.status_code == 423 and detail_calls == {"anon": 0, "acc": 0}
 
-    # 价格监控：加入与「立即检查」
     w = await admin_client.post("/api/v1/buyer/watches", json={"item": "900000000001", "target_price": 1})
-    assert w.status_code == 201, w.text
-    assert (await admin_client.post(f"/api/v1/buyer/watches/{w.json()['id']}/check")).status_code == 200
-    assert detail_calls == {"anon": 0, "acc": 3}
-
-    # 卖家查同款行情
-    r = await admin_client.get("/api/v1/goods/market?keyword=macbook")
-    assert r.status_code == 200, r.text
-    assert calls == {"anon": 1, "acc": 3}
-
-    # 智能搜索「立即搜索」：本次用账号，任务设置仍是匿名
-    from app.domains.buyer.router import _background
+    assert w.status_code == 423 and detail_calls == {"anon": 0, "acc": 0}
 
     task = (await admin_client.post("/api/v1/buyer/tasks", json={**TASK, "decision_mode": "rule"})).json()
+    blocked = await admin_client.post(f"/api/v1/buyer/tasks/{task['id']}/run")
+    assert blocked.status_code == 423 and "搜索账号" in blocked.json()["detail"]
+    assert not _background and calls == {"anon": 1, "acc": 0}
+
+    # 只有明确指定的店铺号会收到实时搜索、详情和任务请求。
+    r = await admin_client.get("/api/v1/buyer/search", params={"keyword": "iphone", "account_id": acc["id"]})
+    assert r.status_code == 200 and len(r.json()["items"]) == 2, r.text
+    assert r.json()["channel"] == {"type": "account", "account_id": acc["id"], "fallback": False}
+    assert (await admin_client.get(f"/api/v1/buyer/items/900000000001/detail?account_id={acc['id']}")).status_code == 200
+    assert detail_calls == {"anon": 0, "acc": 1}
+
+    task = (await admin_client.put(
+        f"/api/v1/buyer/tasks/{task['id']}", json={**TASK, "decision_mode": "rule", "account_id": acc["id"]},
+    )).json()
     assert (await admin_client.post(f"/api/v1/buyer/tasks/{task['id']}/run")).status_code == 202
     await asyncio.gather(*list(_background))
-    assert calls["anon"] == 1 and calls["acc"] > 3
+    assert calls["anon"] == 1 and calls["acc"] > 1
     task = (await admin_client.get(f"/api/v1/buyer/tasks/{task['id']}")).json()
-    assert task["last_status"] == "ok" and task["account_id"] is None
+    assert task["last_status"] == "ok" and task["account_id"] == acc["id"]
+    browser.search.assert_not_awaited()
+
+    # 卖家侧的查行情仍走原有策略。
+    before = calls["acc"]
+    r = await admin_client.get("/api/v1/goods/market?keyword=macbook")
+    assert r.status_code == 200 and calls == {"anon": 1, "acc": before + 1}, r.text
 
 
 def test_sync_task_schedules_and_cancels_backoff_retry(monkeypatch):

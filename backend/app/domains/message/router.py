@@ -15,7 +15,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 
 from app.core.db import session_factory
 from app.core.deps import CurrentUser, SessionDep
@@ -23,6 +23,7 @@ from app.core.pagination import set_total
 from app.core.realtime import hub
 from app.core.security import user_id_from_token
 from app.core.uploads import TooLarge, UploadId, read_limited
+from app.domains.account.access import staff_route
 from app.domains.account.models import XyAccount
 from app.domains.account.service import accessible_account_ids, get_account_for
 from app.domains.goods.models import MyItem
@@ -46,7 +47,7 @@ from app.domains.order.models import (
     Order,
     OrderState,
 )
-from app.domains.system.models import User
+from app.domains.system.models import Role, User
 from app.goofish.errors import RiskBlockedError
 from app.workers.im_gateway import im_status_snapshot
 
@@ -69,6 +70,7 @@ class ConversationOut(BaseModel):
     takeover_until: datetime | None
     bargain_rounds: int
     in_takeover: bool = False
+    needs_reply: bool = False
 
 
 class ItemBrief(BaseModel):
@@ -200,6 +202,10 @@ class RuleIn(BaseModel):
     def _has_content(self) -> "RuleIn":
         if self.action == "reply" and not self.reply.strip() and not self.images:
             raise ValueError("请填写回复内容或添加图片")
+        if self.match == "regex":
+            for kw in self.keywords:
+                if err := service.is_unsafe_regex(kw):
+                    raise ValueError(err)
         return self
 
 
@@ -219,46 +225,80 @@ async def _own_conv(session, user, conv_id: int) -> Conversation:
     conv = await session.get(Conversation, conv_id)
     if conv is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "会话不存在")
-    await get_account_for(session, user, conv.account_id)
+    await get_account_for(session, user, conv.account_id, "support")
     return conv
 
 
-def _conv_out(c: Conversation) -> ConversationOut:
+def _needs_reply():
+    last_dialogue = (
+        select(ChatMessage.direction)
+        .where(
+            ChatMessage.conversation_id == Conversation.id,
+            ChatMessage.account_id == Conversation.account_id,
+            ChatMessage.is_system.is_(False),
+            or_(
+                and_(ChatMessage.direction == "in", ChatMessage.source == MessageSource.BUYER),
+                and_(ChatMessage.direction == "out", ChatMessage.source.in_((
+                    MessageSource.SELLER_APP, MessageSource.WEB_MANUAL, MessageSource.AUTO_AI,
+                    MessageSource.AUTO_KEYWORD, MessageSource.AUTO_DEFAULT,
+                ))),
+            ),
+        )
+        .order_by(ChatMessage.id.desc())
+        .limit(1)
+        .correlate(Conversation)
+        .scalar_subquery()
+    )
+    return last_dialogue == "in"
+
+
+def _conv_out(c: Conversation, needs_reply: bool) -> ConversationOut:
     out = ConversationOut.model_validate(c)
     out.in_takeover = service.in_takeover(c)
+    out.needs_reply = needs_reply
     return out
 
 
 @router.get("/conversations", response_model=list[ConversationOut])
+@staff_route("support")
 async def list_conversations(
     user: CurrentUser,
     session: SessionDep,
     response: Response,
     account_id: int | None = None,
     q: str | None = None,
+    item_id: str | None = Query(None, max_length=32),
+    needs_reply: bool = False,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> list[ConversationOut]:
-    ids = await accessible_account_ids(session, user)
-    stmt = select(Conversation).order_by(Conversation.last_message_at.desc())
+    ids = await accessible_account_ids(session, user, "support")
+    pending = _needs_reply()
+    stmt = select(Conversation).order_by(Conversation.last_message_at.desc(), Conversation.id.desc())
     if ids is not None:
         stmt = stmt.where(Conversation.account_id.in_(ids))
     if account_id is not None:
         stmt = stmt.where(Conversation.account_id == account_id)
+    if item_id is not None:
+        stmt = stmt.where(Conversation.item_id == item_id)
     if q:
         stmt = stmt.where(Conversation.peer_name.contains(q) | Conversation.last_message.contains(q))
+    if needs_reply:
+        stmt = stmt.where(pending)
     await set_total(response, session, stmt)
-    return [_conv_out(c) for c in (await session.execute(stmt.limit(limit).offset(offset))).scalars()]
+    rows = await session.execute(stmt.add_columns(pending).limit(limit).offset(offset))
+    return [_conv_out(conv, bool(waiting)) for conv, waiting in rows]
 
 
 @router.get("/conversations/unread-count")
+@staff_route("support")
 async def get_unread_count(
     user: CurrentUser,
     session: SessionDep,
     account_id: int | None = None,
 ) -> dict[str, int]:
     """获取当前用户可访问账号的未读消息总数。"""
-    ids = await accessible_account_ids(session, user)
+    ids = await accessible_account_ids(session, user, "support")
     stmt = select(func.coalesce(func.sum(Conversation.unread), 0))
     if ids is not None:
         stmt = stmt.where(Conversation.account_id.in_(ids))
@@ -266,6 +306,14 @@ async def get_unread_count(
         stmt = stmt.where(Conversation.account_id == account_id)
     total_unread = (await session.execute(stmt)).scalar() or 0
     return {"total": int(total_unread)}
+
+
+@router.get("/conversations/{conv_id}", response_model=ConversationOut)
+@staff_route("support")
+async def get_conversation(conv_id: int, user: CurrentUser, session: SessionDep) -> ConversationOut:
+    conv = await _own_conv(session, user, conv_id)
+    waiting = await session.scalar(select(_needs_reply()).where(Conversation.id == conv_id))
+    return _conv_out(conv, bool(waiting))
 
 
 @router.get("/conversations/{conv_id}/evidence")
@@ -406,6 +454,7 @@ async def conversation_context(conv_id: int, user: CurrentUser, session: Session
 
 
 @router.get("/conversations/{conv_id}/messages", response_model=list[MessageOut])
+@staff_route("support")
 async def list_messages(conv_id: int, user: CurrentUser, session: SessionDep, before_id: int | None = None) -> list:
     conv = await _own_conv(session, user, conv_id)
     stmt = select(ChatMessage).where(ChatMessage.conversation_id == conv.id)
@@ -416,13 +465,31 @@ async def list_messages(conv_id: int, user: CurrentUser, session: SessionDep, be
 
 
 @router.post("/conversations/{conv_id}/read", status_code=204)
-async def mark_read(conv_id: int, user: CurrentUser, session: SessionDep) -> None:
+@staff_route("support")
+async def mark_read(
+    conv_id: int, user: CurrentUser, session: SessionDep, through_id: int | None = Query(None, ge=1),
+) -> None:
     conv = await _own_conv(session, user, conv_id)
-    conv.unread = 0
+    unread = await session.scalar(select(Conversation.unread).where(Conversation.id == conv.id).with_for_update())
+    if unread is None:
+        raise HTTPException(404, "会话不存在")
+    remaining = 0
+    if through_id is not None:
+        scope = (ChatMessage.conversation_id == conv.id, ChatMessage.account_id == conv.account_id)
+        if not await session.scalar(select(ChatMessage.id).where(*scope, ChatMessage.id == through_id)):
+            raise HTTPException(400, "已读位置不属于该会话")
+        remaining = (await session.execute(
+            select(func.count()).where(
+                *scope, ChatMessage.id > through_id, ChatMessage.direction == "in", ChatMessage.is_system.is_(False),
+            )
+        )).scalar_one()
+    if remaining < unread:
+        await session.execute(update(Conversation).where(Conversation.id == conv.id).values(unread=remaining))
     await session.commit()
 
 
 @router.post("/conversations/{conv_id}/send", response_model=MessageOut)
+@staff_route("support")
 async def send(conv_id: int, body: SendIn, user: CurrentUser, session: SessionDep) -> ChatMessage:
     conv = await _own_conv(session, user, conv_id)
     from app.domains.account.models import XyAccount
@@ -430,22 +497,26 @@ async def send(conv_id: int, body: SendIn, user: CurrentUser, session: SessionDe
     acc = await session.get(XyAccount, conv.account_id)
     try:
         msg = await service.send_text(conv.id, body.text, source=MessageSource.WEB_MANUAL, meta={"user_id": user.id})
+    except TimeoutError as e:
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT, "闲鱼未及时确认，发送结果未知。请先在闲鱼 App 查看会话，再决定是否重发。"
+        ) from e
     except RiskBlockedError as e:
         raise HTTPException(status.HTTP_423_LOCKED, f"发送受限：{e}") from e
     except (ConnectionError, ValueError) as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
-    conv.unread = 0
-    await session.commit()
     await service.set_takeover(conv.id, acc.get_settings().takeover_minutes)
     return msg
 
 
 @router.post("/conversations/{conv_id}/takeover", response_model=ConversationOut)
+@staff_route("support")
 async def takeover(conv_id: int, body: TakeoverIn, user: CurrentUser, session: SessionDep) -> ConversationOut:
     conv = await _own_conv(session, user, conv_id)
     await service.set_takeover(conv.id, body.minutes)
     await session.refresh(conv)
-    return _conv_out(conv)
+    pending = await session.scalar(select(_needs_reply()).select_from(Conversation).where(Conversation.id == conv.id))
+    return _conv_out(conv, bool(pending))
 
 
 @router.get("/conversations/{conv_id}/suggestions")
@@ -469,15 +540,41 @@ async def handle_suggestion(sug_id: int, action: str, user: CurrentUser, session
     if sug is None or action not in ("send", "discard"):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "建议不存在")
     conv = await _own_conv(session, user, sug.conversation_id)
-    if action == "send":
-        try:
-            await service.send_text(
-                sug.conversation_id, sug.text, source=MessageSource.AUTO_AI, meta={"approved_by": user.id}
-            )
-            conv.unread = 0
-        except (ConnectionError, ValueError, RiskBlockedError) as e:
-            raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
-    sug.status = "sent" if action == "send" else "discarded"
+    target_status = "sending" if action == "send" else "discarded"
+    claimed = await session.execute(
+        update(ReplySuggestion)
+        .where(ReplySuggestion.id == sug_id, ReplySuggestion.status == "pending")
+        .values(status=target_status)
+    )
+    if claimed.rowcount != 1:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该建议已处理")
+    await session.commit()
+    if action == "discard":
+        return {"status": "discarded"}
+
+    try:
+        await service.send_text(
+            sug.conversation_id, sug.text, source=MessageSource.AUTO_AI, meta={"approved_by": user.id}
+        )
+    except (ConnectionError, ValueError, RiskBlockedError) as e:
+        await session.execute(
+            update(ReplySuggestion)
+            .where(ReplySuggestion.id == sug_id, ReplySuggestion.status == "sending")
+            .values(status="pending")
+        )
+        await session.commit()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+
+    conv = await session.get(Conversation, conv.id)
+    sug = await session.get(ReplySuggestion, sug_id)
+    assert conv is not None and sug is not None
+    conv.unread = 0
+    if sug.intent == "bargain":
+        parsed = service.parse_suggestion_bargain(sug.note)
+        conv.bargain_rounds += 1
+        if parsed and parsed[0] == "offer":
+            conv.bargain_last_offer = parsed[1]
+    sug.status = "sent"
     await session.commit()
     return {"status": sug.status}
 
@@ -646,14 +743,18 @@ async def delete_rule(rule_id: int, user: CurrentUser, session: SessionDep) -> N
 
 
 @router.get("/im-status")
+@staff_route("identity")
 async def im_status(user: CurrentUser, session: SessionDep) -> dict[str, Any]:
     snapshot = await im_status_snapshot()
-    ids = await accessible_account_ids(session, user)
+    ids = await accessible_account_ids(session, user, "identity")
     if snapshot is None:
         return {"running": False, "accounts": {}}
     return {
         "running": True,
-        "accounts": {k: v for k, v in snapshot.items() if ids is None or int(k) in ids},
+        "accounts": {
+            k: ({"connected": bool(v.get("connected"))} if user.role == Role.STAFF else v)
+            for k, v in snapshot.items() if ids is None or int(k) in ids
+        },
     }
 
 
@@ -670,9 +771,8 @@ async def realtime(ws: WebSocket, token: str = Query(...)) -> None:
         if user is None or not user.is_active:
             await ws.close(code=4401)
             return
-        ids = await accessible_account_ids(s, user)
     await ws.accept()
-    conn = await hub.add(ws, user.id, set(ids) if ids is not None else None)
+    conn = await hub.add(ws, user.id)
     try:
         while True:
             await ws.receive_text()  # 客户端心跳

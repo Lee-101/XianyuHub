@@ -1,20 +1,19 @@
 <script setup lang="ts">
-// 总览：商家每天打开先看的一页——要处理什么、生意怎么样、AI 帮我做了多少、最近订单和咨询、哪些商品受欢迎。
-// 模型、长连接、调度等运行细节不在这里展示。
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ArrowRight, Box, ChatDotRound, Plus, Search, Star, User, View, Warning } from '@element-plus/icons-vue'
 import EChart from '@/components/EChart.vue'
+import DashboardGrowth from '@/components/DashboardGrowth.vue'
+import DashboardSystemPanels from '@/components/DashboardSystemPanels.vue'
 import { getDashboard, type Dashboard, type DashboardAccount } from '@/api/dashboard'
 import { updateAccount } from '@/api/account'
-import { listOrders, type Order } from '@/api/order'
-import { listConversations, type Conversation } from '@/api/message'
 import { listItems, type MyItem } from '@/api/goods'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { useRealtimeStore } from '@/stores/realtime'
 import { usePrefsStore } from '@/stores/prefs'
-import { NEEDS_ACTION_STATUSES, fmtMoney, fmtRelative, orderStatusMap } from '@/utils/format'
+import { useChartPalette } from '@/composables/useChartPalette'
+import { NEEDS_ACTION_STATUSES, fmtMoney } from '@/utils/format'
 
 defineOptions({ name: 'DashboardView' })
 
@@ -22,12 +21,18 @@ const router = useRouter()
 const auth = useAuthStore()
 const realtime = useRealtimeStore()
 const prefs = usePrefsStore()
+const chartPalette = useChartPalette()
 
 const data = ref<Dashboard | null>(null)
-const recentOrders = ref<Order[]>([])
-const recentChats = ref<Conversation[]>([])
 const items = ref<MyItem[]>([])
 const loaded = ref(false)
+const dashboardFailed = ref(false)
+const itemsFailed = ref(false)
+const overviewMode = ref<'today' | 'growth'>('today')
+const overviewOptions = [
+  { label: '今日 · 近7天', value: 'today' },
+  { label: '日 / 周 / 月对比', value: 'growth' },
+]
 let loading = false
 
 const TO_SHIP_STATUSES = `paid,${NEEDS_ACTION_STATUSES}`
@@ -37,18 +42,14 @@ async function load() {
   loading = true
   const seller = prefs.showSeller
   try {
-    const [dash, orders, chats, goods] = await Promise.all([
+    const [dash, goods] = await Promise.allSettled([
       getDashboard(),
-      seller ? listOrders({ limit: 5 }).then((r) => r.items).catch(() => recentOrders.value) : [],
-      seller ? listConversations({ limit: 5 }).then((r) => r.items).catch(() => recentChats.value) : [],
-      seller ? listItems({}).catch(() => items.value) : [],
+      seller ? listItems({}) : Promise.resolve([] as MyItem[]),
     ])
-    data.value = dash
-    recentOrders.value = orders
-    recentChats.value = chats
-    items.value = goods
-  } catch {
-    /* 静默：保留上一次的数据，下一轮自动重试 */
+    dashboardFailed.value = dash.status === 'rejected'
+    itemsFailed.value = goods.status === 'rejected'
+    if (dash.status === 'fulfilled') data.value = dash.value
+    if (goods.status === 'fulfilled') items.value = goods.value
   } finally {
     loading = false
     loaded.value = true
@@ -88,6 +89,23 @@ const today = computed(() => {
 function accountLabel(a: DashboardAccount) {
   return a.remark || a.nickname || `账号 ${a.id}`
 }
+
+const growthAccounts = computed(() => (data.value?.accounts ?? []).map((a) => ({ id: a.id, label: accountLabel(a) })))
+
+const activeSnapshot = computed(() => {
+  const active = items.value.filter((it) => it.status === 'on_sale')
+  const browseKnown = active.filter((it) => it.browse_cnt != null)
+  const wantKnown = active.filter((it) => it.want_cnt != null)
+  return {
+    count: active.length,
+    browse: browseKnown.length ? browseKnown.reduce((s, it) => s + (it.browse_cnt ?? 0), 0) : null,
+    want: wantKnown.length ? wantKnown.reduce((s, it) => s + (it.want_cnt ?? 0), 0) : null,
+  }
+})
+
+watch(() => prefs.showSeller, (show) => {
+  if (show) void load()
+})
 
 // ---------- 待办 ----------
 const abnormalAccounts = computed(() =>
@@ -190,16 +208,10 @@ const chartOptions = [
 const weekTotal = computed(() => (data.value?.trend || []).reduce((s, d) => s + d.amount, 0))
 const weekOrders = computed(() => (data.value?.trend || []).reduce((s, d) => s + d.orders, 0))
 
-function token(name: string, fallback: string) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback
-}
-
 const trendOption = computed(() => {
   const rows = data.value?.trend || []
   const isAmount = chartMetric.value === 'amount'
-  const primary = token('--xh-primary', '#1e9e6a')
-  const muted = token('--xh-muted', '#8a919f')
-  const border = token('--xh-border', '#e8ebf0')
+  const { primary, muted, border } = chartPalette.value
   const values = rows.map((r) => (isAmount ? r.amount : r.orders))
   // 全是 0 时固定一个整数刻度，避免出现 0.3、0.6 这类没意义的小数轴
   const emptyMax = values.every((v) => v === 0) ? (isAmount ? 100 : 4) : undefined
@@ -288,28 +300,6 @@ function accountState(a: DashboardAccount) {
   return a.im_connected ? { label: '在线', dot: 'ok' } : { label: '掉线', dot: 'warn' }
 }
 
-// ---------- 最近订单 / 咨询 ----------
-const itemById = computed(() => new Map(items.value.map((i) => [i.item_id, i])))
-
-const dotOf: Record<string, string> = { success: 'ok', warning: 'warn', danger: 'bad', primary: 'warn', info: '' }
-function orderStatus(o: Order) {
-  // 已付款但未发出 = 待发货，用商家熟悉的说法
-  if (o.status === 'paid') return { label: '待发货', dot: 'warn' }
-  const m = orderStatusMap[o.status]
-  return { label: m?.label || o.status, dot: dotOf[m?.type || 'info'] ?? '' }
-}
-
-// ---------- 商品 ----------
-const goodsCount = computed(() => ({
-  onSale: items.value.filter((i) => i.status === 'on_sale').length,
-  sold: items.value.filter((i) => i.status === 'sold').length,
-}))
-const hotItems = computed(() =>
-  items.value
-    .filter((i) => i.status === 'on_sale')
-    .sort((a, b) => (b.want_cnt || 0) - (a.want_cnt || 0) || (b.browse_cnt || 0) - (a.browse_cnt || 0))
-    .slice(0, 4),
-)
 </script>
 
 <template>
@@ -327,7 +317,14 @@ const hotItems = computed(() =>
 
     <el-skeleton v-if="!loaded" :rows="10" animated />
 
+    <el-alert v-else-if="!data" title="总览数据加载失败" type="error" :closable="false" show-icon>
+      <el-button link type="primary" @click="load()">重新加载</el-button>
+    </el-alert>
+
     <template v-else>
+      <el-alert v-if="dashboardFailed" title="总览刷新失败，显示上次成功读取的数据" type="warning" :closable="false" show-icon>
+        <el-button link type="primary" @click="load()">重新加载</el-button>
+      </el-alert>
       <!-- 待办 -->
       <section class="tiles">
         <button
@@ -359,21 +356,45 @@ const hotItems = computed(() =>
         <!-- 经营数据 -->
         <section v-if="prefs.showSeller" class="card">
           <div class="card-head">
-            <h3>今日经营</h3>
+            <h3>{{ overviewMode === 'today' ? '今日经营' : '经营趋势' }}</h3>
+            <el-segmented v-if="data.accounts.length" v-model="overviewMode" size="small" :options="overviewOptions" aria-label="经营视角切换" />
           </div>
-          <div class="metrics">
-            <div v-for="m in metrics" :key="m.label" class="metric">
-              <span class="metric-label">{{ m.label }}</span>
-              <span class="metric-value">{{ m.value }}</span>
-              <span v-if="m.cmp" class="cmp" :class="m.cmp.dir">{{ m.cmp.text }}</span>
-            </div>
-          </div>
-          <div class="chart-head">
-            <span class="chart-title">近 7 天</span>
-            <span class="chart-sum">{{ fmtMoney(weekTotal) }} · {{ weekOrders }} 笔</span>
-            <el-segmented v-model="chartMetric" size="small" :options="chartOptions" />
-          </div>
-          <EChart :option="trendOption" height="200px" />
+          <template v-if="data.accounts.length">
+            <template v-if="overviewMode === 'today'">
+              <div class="metrics">
+                <div v-for="m in metrics" :key="m.label" class="metric">
+                  <span class="metric-label">{{ m.label }}</span>
+                  <span class="metric-value">{{ m.value }}</span>
+                  <span v-if="m.cmp" class="cmp" :class="m.cmp.dir">{{ m.cmp.text }}</span>
+                </div>
+              </div>
+              <p v-if="data.today.unknown_payment_orders" class="data-note" role="status">
+                {{ data.today.unknown_payment_orders }} 笔订单的付款时间待核实，暂未计入今日经营和近 7 天。
+                <router-link to="/orders/list">核对订单</router-link>
+              </p>
+              <div class="chart-head">
+                <span class="chart-title">近 7 天</span>
+                <span class="chart-sum">{{ fmtMoney(weekTotal) }} · {{ weekOrders }} 笔</span>
+                <el-segmented v-model="chartMetric" size="small" :options="chartOptions" />
+              </div>
+              <EChart :option="trendOption" height="196px" />
+              <p v-if="itemsFailed" class="data-note" role="status">
+                商品同步状态读取失败。<el-button link type="primary" @click="load()">重试</el-button>
+              </p>
+              <p v-else-if="!items.length" class="data-note">
+                工作台暂无已同步商品。<router-link to="/goods/items">查看商品管理</router-link>
+              </p>
+              <div v-else class="goods-strip">
+                <span>在售 <b>{{ activeSnapshot.count }}</b> 件</span>
+                <span>累计浏览 <b>{{ activeSnapshot.browse ?? '—' }}</b></span>
+                <span>累计想要 <b>{{ activeSnapshot.want ?? '—' }}</b></span>
+                <span class="muted">曝光 暂无数据源</span>
+                <router-link to="/operations-workbench" class="strip-link">单品复盘<el-icon><ArrowRight /></el-icon></router-link>
+              </div>
+            </template>
+            <DashboardGrowth v-else :accounts="growthAccounts" :items="items" embedded />
+          </template>
+          <p v-else class="data-note">接入闲鱼账号后查看经营数据。<router-link to="/accounts">账号管理</router-link></p>
         </section>
 
         <!-- 智能托管 + 账号 -->
@@ -444,92 +465,7 @@ const hotItems = computed(() =>
         </section>
       </div>
 
-      <div v-if="prefs.showSeller" class="grid-two">
-        <!-- 最近订单 -->
-        <section class="card flush">
-          <div class="card-head pad">
-            <h3>最近订单</h3>
-            <router-link to="/orders/list" class="more">全部<el-icon><ArrowRight /></el-icon></router-link>
-          </div>
-          <div
-            v-for="o in recentOrders"
-            :key="o.id"
-            class="line"
-            @click="router.push({ path: '/orders/list', query: { q: o.order_id } })"
-          >
-            <el-image class="thumb" :src="itemById.get(o.item_id || '')?.image_url" fit="cover" referrerpolicy="no-referrer">
-              <template #error><span class="thumb-ph"><el-icon><Box /></el-icon></span></template>
-            </el-image>
-            <div class="line-main">
-              <div class="line-title ellipsis">{{ o.item_title || '未命名商品' }}</div>
-              <div class="line-sub ellipsis">{{ o.buyer_nick || '买家' }} · {{ fmtRelative(o.actual_paid_at || o.created_at) }}</div>
-            </div>
-            <div class="line-end">
-              <span class="price">{{ fmtMoney(o.amount) }}</span>
-              <span class="state"><span class="dot" :class="orderStatus(o).dot" />{{ orderStatus(o).label }}</span>
-            </div>
-          </div>
-          <div v-if="!recentOrders.length" class="empty">还没有订单</div>
-        </section>
-
-        <!-- 最近咨询 -->
-        <section class="card flush">
-          <div class="card-head pad">
-            <h3>最近咨询</h3>
-            <router-link to="/messages/inbox" class="more">全部<el-icon><ArrowRight /></el-icon></router-link>
-          </div>
-          <div
-            v-for="c in recentChats"
-            :key="c.id"
-            class="line"
-            @click="router.push({ path: '/messages/inbox', query: { conv: String(c.id) } })"
-          >
-            <el-badge :value="c.unread" :hidden="!c.unread" :max="99">
-              <el-avatar :size="44" class="chat-av">{{ (c.peer_name || '买').slice(0, 1) }}</el-avatar>
-            </el-badge>
-            <div class="line-main">
-              <div class="line-title ellipsis">{{ c.peer_name || '买家' }}</div>
-              <div class="line-sub ellipsis">{{ c.last_message || '—' }}</div>
-            </div>
-            <div class="line-end">
-              <span class="time">{{ fmtRelative(c.last_message_at) }}</span>
-              <span v-if="c.in_takeover" class="takeover">人工接管</span>
-            </div>
-          </div>
-          <div v-if="!recentChats.length" class="empty">还没有买家咨询</div>
-        </section>
-      </div>
-
-      <!-- 我的商品 -->
-      <section v-if="prefs.showSeller" class="card">
-        <div class="card-head">
-          <h3>我的商品</h3>
-          <span class="card-hint">在售 {{ goodsCount.onSale }} · 已售 {{ goodsCount.sold }}</span>
-          <router-link to="/goods/items" class="more">商品管理<el-icon><ArrowRight /></el-icon></router-link>
-        </div>
-        <div v-if="hotItems.length" class="goods">
-          <button
-            v-for="g in hotItems"
-            :key="g.id"
-            type="button"
-            class="good"
-            @click="router.push({ path: '/goods/items', query: { q: g.title } })"
-          >
-            <el-image class="good-img" :src="g.image_url" fit="cover" referrerpolicy="no-referrer" lazy>
-              <template #error><span class="thumb-ph"><el-icon><Box /></el-icon></span></template>
-            </el-image>
-            <span class="good-title">{{ g.title }}</span>
-            <span class="good-foot">
-              <span class="price">{{ fmtMoney(g.price) }}</span>
-              <span class="good-stat">{{ g.want_cnt ?? 0 }} 想要 · {{ g.browse_cnt ?? 0 }} 浏览</span>
-            </span>
-          </button>
-        </div>
-        <div v-else class="goods-empty">
-          <span>还没有在售商品，拍几张照片，AI 帮你写标题和定价</span>
-          <el-button type="primary" plain :icon="Plus" @click="router.push('/goods/publish')">发布商品</el-button>
-        </div>
-      </section>
+      <DashboardSystemPanels v-if="auth.isAdmin && data" :system="data.system" :events="data.risk_events" :accounts="growthAccounts" />
     </template>
   </div>
 </template>
@@ -576,27 +512,16 @@ const hotItems = computed(() =>
   padding: 20px;
   min-width: 0;
 }
-.card.flush {
-  padding: 0 0 8px;
-}
 .card-head {
   display: flex;
   align-items: center;
   gap: 10px;
   margin-bottom: 16px;
 }
-.card-head.pad {
-  padding: 20px 20px 0;
-  margin-bottom: 8px;
-}
 .card-head h3 {
   margin: 0;
   font-size: var(--xh-fs-lg);
   font-weight: 600;
-}
-.card-hint {
-  color: var(--xh-muted);
-  font-size: var(--xh-fs-sm);
 }
 .more {
   margin-left: auto;
@@ -731,6 +656,35 @@ const hotItems = computed(() =>
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+}
+.data-note { margin: 8px 0; color: var(--xh-text-2); font-size: var(--xh-fs-xs); }
+.data-note a { color: var(--xh-primary); }
+.goods-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--xh-border);
+  font-size: var(--xh-fs-xs);
+  color: var(--xh-text-2);
+}
+.goods-strip b {
+  color: var(--xh-text);
+  font-variant-numeric: tabular-nums;
+}
+.goods-strip .muted {
+  color: var(--xh-muted);
+}
+.strip-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--xh-primary);
+  text-decoration: none;
+  font-weight: 500;
 }
 .metric {
   display: flex;
@@ -909,141 +863,11 @@ const hotItems = computed(() =>
   background: var(--xh-danger);
 }
 
-/* 列表 */
-.grid-two {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 16px;
-}
-.line {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 20px;
-  cursor: pointer;
-}
-.line:hover {
-  background: var(--xh-fill);
-}
-.thumb {
-  width: 44px;
-  height: 44px;
-  border-radius: var(--xh-radius-sm);
-  flex: none;
-  background: var(--xh-fill-strong);
-}
-.thumb-ph {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--xh-disabled);
-  font-size: 20px;
-  background: var(--xh-fill-strong);
-}
-.chat-av {
-  background: var(--xh-primary-soft);
-  color: var(--xh-primary);
-  font-weight: 600;
-}
-.line-main {
-  flex: 1;
-  min-width: 0;
-}
-.line-title {
-  font-weight: 500;
-}
-.line-sub {
-  color: var(--xh-muted);
-  font-size: var(--xh-fs-sm);
-  margin-top: 2px;
-}
-.line-end {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  flex: none;
-}
-.price {
-  color: var(--xh-price);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.time {
-  color: var(--xh-muted);
-  font-size: var(--xh-fs-xs);
-}
-.takeover {
-  font-size: var(--xh-fs-xs);
-  color: var(--xh-warning-text);
-}
-
-/* 商品 */
-.goods {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-}
-.good {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 0;
-  border: none;
-  background: none;
-  font: inherit;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.good-img {
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  border-radius: var(--xh-radius-md);
-  background: var(--xh-fill-strong);
-}
-.good:hover .good-title {
-  color: var(--xh-primary);
-}
-.good-title {
-  font-size: var(--xh-fs-md);
-  line-height: 1.45;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.good-foot {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.good-stat {
-  color: var(--xh-muted);
-  font-size: var(--xh-fs-xs);
-  white-space: nowrap;
-}
-.goods-empty {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 16px 18px;
-  border-radius: var(--xh-radius-md);
-  background: var(--xh-fill);
-  color: var(--xh-text-2);
-}
-
 @media (max-width: 1100px) {
   .tiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .grid-main,
-  .grid-two {
+  .grid-main {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1069,20 +893,8 @@ const hotItems = computed(() =>
   .metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .goods {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .card {
     padding: 16px;
-  }
-  .card.flush {
-    padding: 0 0 8px;
-  }
-  .card-head.pad {
-    padding: 16px 16px 0;
-  }
-  .line {
-    padding: 10px 16px;
   }
 }
 </style>

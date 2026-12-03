@@ -272,7 +272,7 @@ async function save() {
                 <el-select v-model="state.form.account_id" clearable placeholder="匿名搜索（推荐）" class="w240">
                   <el-option v-for="a in accounts.list" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
                 </el-select>
-                <div class="form-tip">留空使用匿名会话搜索，避免主账号因频繁搜索被风控。</div>
+                <div class="form-tip">留空时使用匿名通道。需要用店铺号搜索时，请在这里明确选择。</div>
               </el-form-item>
             </el-form>
           </el-tab-pane>

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import * as api from '@/api/system'
-import type { UserOut } from '@/api/system'
+import type { StoreRole, UserOut } from '@/api/system'
 import { getItem, removeItem, setItem, TOKEN_KEY, USER_KEY } from '@/utils/storage'
 
 function loadUser(): UserOut | null {
@@ -18,6 +18,14 @@ export const useAuthStore = defineStore('auth', () => {
   const token = ref<string | null>(getItem(TOKEN_KEY))
   const user = ref<UserOut | null>(loadUser())
   const isAdmin = computed(() => user.value?.role === 'admin')
+  const isStaff = computed(() => user.value?.role === 'staff')
+  function hasStoreRole(role: StoreRole, accountId?: number) {
+    if (!isStaff.value) return true
+    const grants = user.value?.store_roles ?? {}
+    return accountId == null ? Object.values(grants).includes(role) : grants[accountId] === role
+  }
+  const canSupport = computed(() => hasStoreRole('support'))
+  const canOperate = computed(() => hasStoreRole('operations'))
 
   async function login(username: string, password: string) {
     const res = await api.login(username, password)
@@ -40,5 +48,5 @@ export const useAuthStore = defineStore('auth', () => {
     removeItem(USER_KEY)
   }
 
-  return { token, user, isAdmin, login, refreshMe, logout }
+  return { token, user, isAdmin, isStaff, canSupport, canOperate, hasStoreRole, login, refreshMe, logout }
 })

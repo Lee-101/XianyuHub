@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { getItem, TOKEN_KEY } from '@/utils/storage'
 import { getUnreadCount } from '@/api/message'
+import { useAuthStore } from './auth'
 
 export interface RealtimeEvent {
   event: 'message' | 'suggestion' | string
@@ -12,6 +13,7 @@ type Listener = (ev: RealtimeEvent) => void
 
 /** WebSocket 实时推送：自动重连（指数退避）+ 心跳 + 全局未读消息计数感知 */
 export const useRealtimeStore = defineStore('realtime', () => {
+  const auth = useAuthStore()
   const connected = ref(false)
   const totalUnread = ref(0)
   const listeners = new Set<Listener>()
@@ -22,6 +24,10 @@ export const useRealtimeStore = defineStore('realtime', () => {
   let stopped = true
 
   async function refreshUnread() {
+    if (!auth.canSupport) {
+      totalUnread.value = 0
+      return
+    }
     try {
       const res = await getUnreadCount()
       totalUnread.value = res.total || 0
@@ -32,10 +38,6 @@ export const useRealtimeStore = defineStore('realtime', () => {
 
   function setUnread(count: number) {
     totalUnread.value = Math.max(0, count)
-  }
-
-  function decrementUnread(amount = 1) {
-    totalUnread.value = Math.max(0, totalUnread.value - amount)
   }
 
   function connect() {
@@ -102,7 +104,6 @@ export const useRealtimeStore = defineStore('realtime', () => {
     totalUnread,
     refreshUnread,
     setUnread,
-    decrementUnread,
     connect,
     disconnect,
     subscribe,

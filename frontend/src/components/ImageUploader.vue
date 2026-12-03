@@ -200,8 +200,8 @@ const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigat
   width: 100%;
   padding: 32px 16px;
   border-radius: 12px;
-  border: 1.5px dashed #cfd5dd;
-  background: linear-gradient(180deg, #fbfcfd 0%, #f6f9f8 100%);
+  border: 1.5px dashed var(--xh-border-strong);
+  background: var(--xh-bg);
   transition:
     border-color 0.2s,
     background 0.2s,
@@ -217,7 +217,7 @@ const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigat
 }
 .zone-icon {
   font-size: 42px;
-  color: var(--el-color-primary-light-3);
+  color: var(--xh-primary);
   margin-bottom: 8px;
 }
 .zone-title {
@@ -265,13 +265,13 @@ const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigat
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #f2f3f5;
+  background: var(--xh-fill);
   color: var(--xh-muted);
   font-size: 22px;
 }
 .placeholder {
   border: 1px solid var(--xh-border);
-  background: #f7f8fa;
+  background: var(--xh-bg);
 }
 .cover {
   position: absolute;
@@ -334,7 +334,8 @@ const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigat
   height: 92px;
   padding: 0;
   border-radius: 10px;
-  border: 1.5px dashed #cfd5dd;
+  border: 1.5px dashed var(--xh-border-strong);
+  background: var(--xh-bg);
   display: flex;
   flex-direction: column;
   align-items: center;

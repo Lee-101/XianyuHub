@@ -254,7 +254,7 @@ def parse_user_items(data: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
                 "status": "在售" if status == 0 else "已售" if status == 1 else str(status),
             }
         )
-    return rows, bool(data.get("nextPage"))
+    return rows, str(data.get("nextPage")).strip().lower() in {"true", "1"}
 
 
 def parse_ratings(data: dict[str, Any]) -> tuple[list[SellerRating], bool]:

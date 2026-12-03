@@ -6,14 +6,15 @@
 
 import asyncio
 import hashlib
-import json
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 from loguru import logger
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, event, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from app.core.crypto import get_vault
 from app.core.db import session_factory
@@ -71,7 +72,9 @@ def _aware(dt: datetime | None) -> datetime | None:
 
 
 # ---------------------------------------------------------------- 状态机
-async def transition(s: AsyncSession, order: Order, to: str, *, reason: str | None = None) -> bool:
+async def transition(
+    s: AsyncSession, order: Order, to: str, *, reason: str | None = None, desktop: bool = True,
+) -> bool:
     if order.status == to:
         return True
     if to not in TRANSITIONS.get(order.status, set()):
@@ -102,11 +105,16 @@ async def transition(s: AsyncSession, order: Order, to: str, *, reason: str | No
     if reason is not None:
         order.fail_reason = reason
         values["fail_reason"] = reason
-    result = await s.execute(update(Order).where(Order.id == order.id, Order.status == order.status).values(**values))
+    previous = order.status
+    result = await s.execute(update(Order).where(Order.id == order.id, Order.status == previous).values(**values))
     if result.rowcount != 1:
         return False  # 并发下已被其他流程改变
+    alert = desktop and (
+        to in (OrderState.REFUNDING, OrderState.REFUNDED)
+        or (previous == OrderState.PENDING_PAY and to == OrderState.PAID)
+    )
     order.status = to
-    _spawn_push({"id": order.id, "order_id": order.order_id, "status": to}, order.account_id)
+    _queue_order_push(s, order, desktop=alert)
     return True
 
 
@@ -120,11 +128,27 @@ async def _card_may_be_out(s: AsyncSession, order: Order) -> bool:
     return sent.first() is not None
 
 
-def _spawn_push(data: dict[str, Any], account_id: int) -> None:
-    """订单状态变化推送到前端（不阻塞事务）。"""
-    task = asyncio.get_running_loop().create_task(hub.publish("order", data, account_id=account_id))
-    _push_tasks.add(task)
-    task.add_done_callback(_push_tasks.discard)
+def _publish_order_changes(session: Session) -> None:
+    for data in session.info.pop("order_changes", []):
+        task = asyncio.create_task(hub.publish("order", data, account_id=data["account_id"]))
+        _push_tasks.add(task)
+        task.add_done_callback(_push_tasks.discard)
+
+
+def _discard_order_changes(session: Session) -> None:
+    session.info.pop("order_changes", None)
+
+
+def _queue_order_push(s: AsyncSession, order: Order, *, desktop: bool) -> None:
+    """Commit order changes before notifying clients, so a clicked alert always opens saved data."""
+    session = s.sync_session
+    if not event.contains(session, "after_commit", _publish_order_changes):
+        event.listen(session, "after_commit", _publish_order_changes)
+        event.listen(session, "after_rollback", _discard_order_changes)
+    session.info.setdefault("order_changes", []).append({
+        "id": order.id, "order_id": order.order_id, "account_id": order.account_id,
+        "status": order.status, "desktop": desktop,
+    })
 
 
 def _apply_remote(order: Order, remote: RemoteOrder) -> None:
@@ -150,6 +174,22 @@ _REMOTE_TO_LOCAL = {
     OrderStatus.REFUNDED: OrderState.REFUNDED,
 }
 
+_ORDER_NOTICES = {
+    SystemNotice.ORDER_CREATED, SystemNotice.PAID, SystemNotice.SHIPPED,
+    SystemNotice.RECEIVED, SystemNotice.CLOSED, SystemNotice.REFUND,
+}
+
+
+async def _verified_order(account_id: int, order_id: str) -> RemoteOrder | None:
+    try:
+        remote = await get_runtime().gateway.get_order_detail(account_id, order_id)
+    except GoofishError as exc:
+        logger.warning("订单详情核验失败 order={} err={}", order_id, exc)
+        return None
+    if remote.order_id != order_id or remote.status == OrderStatus.UNKNOWN:
+        return None
+    return remote
+
 
 async def upsert_order(s: AsyncSession, account_id: int, order_id: str, **fields: Any) -> tuple[Order, bool]:
     order = (
@@ -171,82 +211,79 @@ async def on_order_event(payload: dict[str, Any]) -> None:
     account_id = payload.get("account_id")
     order_id = payload.get("order_id")
     notice = payload.get("notice")
-    if account_id is None or not order_id:
-        if notice == SystemNotice.PAID and account_id is not None:
+    if account_id is None or notice not in _ORDER_NOTICES:
+        return
+    if not order_id:
+        if notice == SystemNotice.PAID:
             # 拿不到订单号时，主动同步一次待发货订单兜底
             await sync_orders(account_id)
         return
+    remote = await _verified_order(account_id, order_id)
+    if remote is None or (remote.status == OrderStatus.PAID and notice != SystemNotice.PAID):
+        return
     async with session_factory()() as s:
-        order, _ = await upsert_order(
-            s,
-            account_id,
-            order_id,
-            buyer_id=payload.get("buyer_id"),
-            item_id=payload.get("item_id"),
-            cid=payload.get("cid"),
-        )
-        if notice == SystemNotice.REFUND:
-            await transition(s, order, OrderState.REFUNDING)
-        elif notice == SystemNotice.CLOSED:
-            await transition(s, order, OrderState.CLOSED)
-        elif notice == SystemNotice.RECEIVED:
-            await transition(s, order, OrderState.COMPLETED)
-        elif notice == SystemNotice.SHIPPED and order.status in (OrderState.PAID, OrderState.RISK_HOLD):
-            await transition(s, order, OrderState.DELIVERED)
+        order, created = await upsert_order(s, account_id, order_id)
+        buyer_id = remote.buyer_id or order.buyer_id
+        if payload.get("cid") and buyer_id and payload.get("buyer_id") != buyer_id:
+            return
+        _apply_remote(order, remote)
+        if payload.get("cid") and buyer_id:
+            order.cid = payload["cid"]
+        local = _REMOTE_TO_LOCAL[remote.status]
+        changed = local != OrderState.PAID and local != order.status and await transition(s, order, local)
+        if created and notice == SystemNotice.ORDER_CREATED and local == OrderState.PENDING_PAY:
+            _queue_order_push(s, order, desktop=True)
         await s.commit()
         order_pk, status = order.id, order.status
-    if notice == SystemNotice.PAID:
-        payment_at = datetime.fromisoformat(payload["event_at"]) if payload.get("event_at") else None
-        await handle_paid(order_pk, payment_at=payment_at)
-    elif notice == SystemNotice.REFUND:
+    if remote.status == OrderStatus.PAID:
+        payment_at = None
+        event_at = payload.get("event_at")
+        if isinstance(event_at, str) and (not payload.get("cid") or buyer_id):
+            try:
+                payment_at = datetime.fromisoformat(event_at)
+            except ValueError:
+                pass  # 通知时间不可用时保留未知，已核实的付款状态仍可同步。
+        await handle_paid(order_pk, payment_at=payment_at, remote=remote)
+    elif changed and status in (OrderState.REFUNDING, OrderState.REFUNDED):
         await _notify_owner(
             account_id,
             NotifyEvents.DELIVERY_FAILED,
-            f"⚠️ 订单 {order_id} 买家申请退款",
+            f"⚠️ 订单 {order_id} 进入退款状态",
             "已冻结该订单的自动发货，请人工处理。",
         )
-    elif notice == SystemNotice.RECEIVED and status == OrderState.COMPLETED:
+    elif notice == SystemNotice.RECEIVED and remote.status == OrderStatus.COMPLETED and status == OrderState.COMPLETED:
         await maybe_rate(order_pk)
 
 
-async def handle_paid(order_pk: int, *, confirmed: bool = False, payment_at: datetime | None = None) -> None:
-    """confirmed=True 表示已从闲鱼订单列表确认已付款（订单同步）。
-    来自聊天里的付款通知时不可信（买家可以手打一段伪造的通知），必须由订单详情确认已付款才发货。"""
-    """付款：用订单详情接口二次校验（防止伪造的聊天文案触发发货），然后按设置自动发货。"""
+async def handle_paid(
+    order_pk: int, *, payment_at: datetime | None = None, remote: RemoteOrder | None = None, desktop: bool = True,
+) -> bool:
+    """仅凭对应订单详情确认付款，列表和消息只触发核验。"""
+    if remote is None:
+        async with session_factory()() as s:
+            order = await s.get(Order, order_pk)
+            if order is None:
+                return False
+            account_id, order_id = order.account_id, order.order_id
+        remote = await _verified_order(account_id, order_id)
+        if remote is None:
+            return False
     async with session_factory()() as s:
         order = await s.get(Order, order_pk)
-        if order is None:
-            return
+        if order is None or order.order_id != remote.order_id or remote.status == OrderStatus.UNKNOWN:
+            return False
         account_id, order_id = order.account_id, order.order_id
-    try:
-        remote = await get_runtime().gateway.get_order_detail(account_id, order_id)
-    except GoofishError as e:
-        logger.warning("订单详情获取失败 order={} err={}", order_id, e)
-        remote = None
-    async with session_factory()() as s:
-        order = await s.get(Order, order_pk)
-        if remote is not None:
-            _apply_remote(order, remote)
-            if remote.status not in (OrderStatus.PAID, OrderStatus.UNKNOWN):
-                local = _REMOTE_TO_LOCAL.get(remote.status)
-                if local:
-                    await transition(s, order, local)
-                await s.commit()
-                return
-        if not confirmed and (remote is None or remote.status != OrderStatus.PAID):
-            # 没从闲鱼确认已付款：不发货，交给订单同步核实（真付款的订单下一轮同步会补发）
-            logger.warning(
-                "付款通知未经闲鱼确认，暂不发货 order={} remote={}",
-                order_id,
-                remote.status_text if remote else "查询失败",
-            )
+        _apply_remote(order, remote)
+        if remote.status != OrderStatus.PAID:
+            await transition(s, order, _REMOTE_TO_LOCAL[remote.status], desktop=desktop)
             await s.commit()
-            return
-        if order.status == OrderState.PENDING_PAY:
-            await transition(s, order, OrderState.PAID)
+            return False
+        newly_paid = order.status == OrderState.PENDING_PAY and await transition(s, order, OrderState.PAID, desktop=desktop)
+        if order.status != OrderState.PAID:
+            return False
         # 只使用平台付款通知携带的时间，并要求订单详情确认已付款。
         # 列表同步、消息缺少时间或详情查询失败时，不能把“现在”冒充实际付款时间。
-        if payment_at is not None and remote is not None and remote.status == OrderStatus.PAID and order.actual_paid_at is None:
+        if payment_at is not None and order.actual_paid_at is None:
             order.actual_paid_at = _aware(payment_at)
         if order.paid_at is None:
             order.paid_at = datetime.now(UTC)
@@ -255,8 +292,9 @@ async def handle_paid(order_pk: int, *, confirmed: bool = False, payment_at: dat
         settings = acc.get_settings()
         title, amount = order.item_title or order.item_id, order.amount
         self_ship = order.id in await self_ship_order_ids(s, [order])
-    await bus.publish(Topics.ORDER_PAID, {"account_id": account_id, "order_pk": order_pk})
-    if self_ship:
+    if newly_paid:
+        await bus.publish(Topics.ORDER_PAID, {"account_id": account_id, "order_pk": order_pk})
+    if newly_paid and self_ship:
         # 实物商品：网页端没有填运单号发货的功能，提醒卖家去 App 发货（推送里不带收货地址）
         await _notify_owner(
             account_id,
@@ -265,12 +303,13 @@ async def handle_paid(order_pk: int, *, confirmed: bool = False, payment_at: dat
             f"金额：{amount}　订单号：{order_id}\n买家已付款，请尽快在闲鱼 App 里发货；"
             "收货信息和扫码去发货在管理台「订单管理」里查看。",
         )
-    else:
+    elif newly_paid:
         await _notify_owner(
             account_id, NotifyEvents.ORDER_PAID, f"💰 新订单已付款：{title}", f"金额：{amount}　订单号：{order_id}"
         )
     if settings.auto_delivery:
-        await deliver(order_pk)
+        await deliver(order_pk, remote=remote)
+    return newly_paid
 
 
 # ---------------------------------------------------------------- 实物订单：卖家自己发货
@@ -469,22 +508,42 @@ def _render(template: str, order: Order, content: str = "") -> str:
     return out
 
 
+def _render_api_body(value: Any, order: Order) -> Any:
+    if isinstance(value, dict):
+        return {key: _render_api_body(child, order) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_render_api_body(child, order) for child in value]
+    if isinstance(value, str):
+        return _render(value, order)
+    return value
+
+
 async def call_delivery_api(cfg: dict[str, Any], order: Order, *, allow_private: bool = False) -> str:
-    url = cfg.get("url", "")
     try:
-        await check_url(url, allow_private=allow_private)
+        timeout = float(cfg.get("timeout", 15))
+    except (TypeError, ValueError, OverflowError) as e:
+        raise DeliveryError("API 取货超时时间必须是数字") from e
+    if not math.isfinite(timeout):
+        raise DeliveryError("API 取货超时时间必须是有限数值")
+    timeout = min(60.0, max(1.0, timeout))
+    url = cfg.get("url", "")
+    method = cfg.get("method", "POST").upper()
+    body = _render_api_body(cfg.get("body") or {}, order)
+    try:
+        async with asyncio.timeout(timeout):
+            await check_url(url, allow_private=allow_private)
+            async with httpx.AsyncClient(timeout=timeout) as http:
+                resp = await http.request(
+                    method,
+                    url,
+                    headers=cfg.get("headers") or {},
+                    json=body if method != "GET" else None,
+                    params=body if method == "GET" else None,
+                )
     except UnsafeTargetError as e:
         raise DeliveryError(f"API 取货地址无效：{e}") from e
-    method = cfg.get("method", "POST").upper()
-    body = json.loads(_render(json.dumps(cfg.get("body") or {}, ensure_ascii=False), order) or "{}")
-    async with httpx.AsyncClient(timeout=float(cfg.get("timeout", 15))) as http:
-        resp = await http.request(
-            method,
-            url,
-            headers=cfg.get("headers") or {},
-            json=body if method != "GET" else None,
-            params=body if method == "GET" else None,
-        )
+    except (TimeoutError, httpx.TimeoutException) as e:
+        raise DeliveryError(f"API 取货超时（{timeout:g} 秒）") from e
     if resp.status_code >= 400:
         raise DeliveryError(f"API 取货失败 HTTP {resp.status_code}")
     path = cfg.get("result_path") or ""
@@ -498,22 +557,52 @@ async def call_delivery_api(cfg: dict[str, Any], order: Order, *, allow_private:
     return str(data)
 
 
-async def deliver(order_pk: int, *, force: bool = False, user_id: int | None = None) -> bool:
+async def deliver(
+    order_pk: int, *, force: bool = False, user_id: int | None = None, remote: RemoteOrder | None = None,
+) -> bool:
     lock = _order_locks.setdefault(order_pk, asyncio.Lock())
     async with lock:
-        return await _deliver(order_pk, force=force, user_id=user_id)
+        if remote is None:
+            async with session_factory()() as s:
+                order = await s.get(Order, order_pk)
+                if order is None:
+                    return False
+                account_id, order_id = order.account_id, order.order_id
+            remote = await _verified_order(account_id, order_id)
+        if remote is None:
+            return False
+        return await _deliver(order_pk, force=force, user_id=user_id, remote=remote)
 
 
-async def _deliver(order_pk: int, *, force: bool, user_id: int | None) -> bool:
+async def _deliver(order_pk: int, *, force: bool, user_id: int | None, remote: RemoteOrder) -> bool:
     gateway = get_runtime().gateway
     async with session_factory()() as s:
         order = await s.get(Order, order_pk)
-        if order is None:
+        if order is None or order.order_id != remote.order_id:
             return False
+        eligible = (OrderState.PAID, OrderState.DELIVER_FAILED)
+        if force:
+            eligible += (OrderState.RISK_HOLD, OrderState.MANUAL)
+        if order.status not in eligible:
+            return False
+        if remote.status != OrderStatus.PAID:
+            # 若上轮已确认发货但尚未送出内容，只在平台仍为已发货且有本机确认记录时补发。
+            own_partial = remote.status == OrderStatus.SHIPPED and await s.scalar(
+                select(DeliveryRecord.id).where(
+                    DeliveryRecord.order_pk == order.id, DeliveryRecord.consigned.is_(True),
+                    DeliveryRecord.message_sent.is_(False),
+                ).limit(1)
+            )
+            if not own_partial:
+                local = _REMOTE_TO_LOCAL.get(remote.status)
+                if local is not None:
+                    _apply_remote(order, remote)
+                    await transition(s, order, local)
+                    await s.commit()
+                return False
         acc = await s.get(XyAccount, order.account_id)
         owner_id, settings = acc.owner_id, acc.get_settings()
-        if order.status == OrderState.RISK_HOLD and force:
-            await transition(s, order, OrderState.PAID)
+        _apply_remote(order, remote)
         binding = await find_binding(s, order, owner_id)
         if binding is None:
             if force:
@@ -542,6 +631,12 @@ async def _deliver(order_pk: int, *, force: bool, user_id: int | None) -> bool:
                     "订单已转为待人工，请在「订单发货 → 自动发货 → 商品关联」中设置后手动发货。",
                 )
             return False
+        if not order.buyer_id:
+            order.fail_reason = "订单买家尚未核实，请同步订单后再发货"
+            await s.commit()
+            return False
+        if order.status == OrderState.RISK_HOLD and force:
+            await transition(s, order, OrderState.PAID)
         # 限购检查到标记「发货中」之间串行：否则同一买家并发的两单会同时通过检查
         async with _precheck_lock:
             reason = None if force else await precheck(s, order, owner_id, binding)
@@ -601,7 +696,7 @@ async def _deliver(order_pk: int, *, force: bool, user_id: int | None) -> bool:
 
     async def send_message() -> None:
         conv = await message_service.find_conversation(account_id, cid=cid) if cid else None
-        if conv is None:
+        if conv is None or conv.peer_id != buyer_id or (item_id and conv.item_id not in (None, item_id)):
             conv = await message_service.find_conversation(account_id, peer_id=buyer_id, item_id=item_id)
         if conv is None:
             raise DeliveryError("找不到与买家的会话，无法发送发货内容")
@@ -932,7 +1027,7 @@ async def check_stock(pool_id: int) -> None:
 async def sync_orders(account_id: int, pages: int = 2) -> dict[str, int]:
     gateway = get_runtime().gateway
     created = paid = 0
-    to_handle: list[int] = []
+    to_handle: list[tuple[int, bool]] = []
     for page in range(1, pages + 1):
         orders, more = await gateway.list_sold_orders(account_id, page)
         async with session_factory()() as s:
@@ -944,25 +1039,21 @@ async def sync_orders(account_id: int, pages: int = 2) -> dict[str, int]:
                     order.created_at = remote.created_at
                 local = _REMOTE_TO_LOCAL.get(remote.status)
                 if local == OrderState.PAID and order.status == OrderState.PENDING_PAY:
-                    to_handle.append(order.id)
-                    paid += 1
+                    to_handle.append((order.id, not is_new))
                 elif local and local != OrderState.PAID:
-                    await transition(s, order, local)
+                    await transition(s, order, local, desktop=not is_new)
             await s.commit()
         if not more:
             break
-    for order_pk in to_handle:
-        await handle_paid(order_pk, confirmed=True)
+    for order_pk, desktop in to_handle:
+        paid += int(await handle_paid(order_pk, desktop=desktop))
     return {"created": created, "paid": paid}
 
 
-async def sync_all_auto_delivery() -> None:
+async def sync_all_active_orders() -> None:
+    """定时同步所有在线账号的订单，不再绑定 auto_delivery（是否自动发货由 handle_paid 单独判定）。"""
     async with session_factory()() as s:
-        accounts = [
-            a.id
-            for a in (await s.execute(select(XyAccount))).scalars()
-            if a.get_settings().auto_delivery and a.status == "active"
-        ]
+        accounts = [a.id for a in (await s.execute(select(XyAccount).where(XyAccount.status == "active"))).scalars()]
     for account_id in accounts:
         try:
             await sync_orders(account_id, pages=1)
@@ -970,6 +1061,9 @@ async def sync_all_auto_delivery() -> None:
             logger.warning("订单同步失败 account={} err={}", account_id, e)
         except Exception:  # noqa: BLE001  一个账号出错不能让其余账号的付款都漏同步
             logger.exception("订单同步异常 account={}", account_id)
+
+
+sync_all_auto_delivery = sync_all_active_orders
 
 
 async def maybe_rate(order_pk: int) -> None:

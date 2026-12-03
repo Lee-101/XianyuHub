@@ -108,6 +108,79 @@
   --el-border-radius-small: 6px;
 }
 
+html.dark {
+  --xh-primary: #62dcb1;
+  --xh-primary-hover: #0c674f;
+  --xh-primary-soft: #18392f;
+  --xh-primary-border: #356e5c;
+  --xh-bg: #101824;
+  --xh-card: #172332;
+  --xh-fill: #1d2c3e;
+  --xh-fill-strong: #2a3a4e;
+  --xh-border: #2c3c50;
+  --xh-border-strong: #42546a;
+  --xh-text: #e7eef7;
+  --xh-text-2: #c4d1e1;
+  --xh-muted: #9eafc5;
+  --xh-disabled: #8396af;
+  --xh-success: #62dcb1;
+  --xh-warning: #f4bb63;
+  --xh-warning-text: #f6c579;
+  --xh-danger: #ff92a6;
+  --xh-info: #a7b8cd;
+  --xh-price: #ffb48d;
+
+  --el-bg-color: var(--xh-card);
+  --el-bg-color-page: var(--xh-bg);
+  --el-bg-color-overlay: var(--xh-card);
+  --el-text-color-primary: var(--xh-text);
+  --el-text-color-regular: var(--xh-text-2);
+  --el-text-color-secondary: var(--xh-muted);
+  --el-text-color-placeholder: var(--xh-disabled);
+  --el-text-color-disabled: var(--xh-disabled);
+  --el-border-color-darker: var(--xh-border-strong);
+  --el-border-color-dark: var(--xh-border-strong);
+  --el-border-color: var(--xh-border);
+  --el-border-color-light: var(--xh-border);
+  --el-border-color-lighter: var(--xh-border);
+  --el-border-color-extra-light: var(--xh-border);
+  --el-fill-color: var(--xh-fill);
+  --el-fill-color-light: var(--xh-fill);
+  --el-fill-color-lighter: var(--xh-fill);
+  --el-fill-color-extra-light: var(--xh-bg);
+  --el-fill-color-dark: var(--xh-fill-strong);
+  --el-fill-color-darker: var(--xh-fill-strong);
+  --el-fill-color-blank: var(--xh-card);
+  --el-color-primary: #087a5a;
+  --el-color-primary-light-3: #0c7256;
+  --el-color-primary-light-5: #32785f;
+  --el-color-primary-light-7: var(--xh-primary-border);
+  --el-color-primary-light-8: #255345;
+  --el-color-primary-light-9: var(--xh-primary-soft);
+  --el-color-primary-dark-2: #0a634b;
+  --el-color-success: var(--xh-success);
+  --el-color-success-light-7: var(--xh-primary-border);
+  --el-color-success-light-9: var(--xh-primary-soft);
+  --el-color-warning: var(--xh-warning);
+  --el-color-warning-light-7: #75582e;
+  --el-color-warning-light-9: #382d20;
+  --el-color-danger: var(--xh-danger);
+  --el-color-danger-light-7: #743c4b;
+  --el-color-danger-light-9: #402735;
+  --el-color-error: var(--xh-danger);
+  --el-color-error-light-7: var(--el-color-danger-light-7);
+  --el-color-error-light-9: var(--el-color-danger-light-9);
+  --el-color-info: var(--xh-info);
+  --el-menu-active-color: var(--xh-primary);
+}
+
+html.dark .el-link--primary {
+  --el-link-text-color: var(--xh-primary);
+}
+html.dark .el-button--primary:is(.is-link, .is-text) {
+  --el-button-text-color: var(--xh-primary);
+}
+
 * {
   box-sizing: border-box;
 }
@@ -237,14 +310,14 @@ body {
 
 /* 现代化表格外观（轻量排版，减少纵向压迫） */
 .el-table {
-  --el-table-header-bg-color: #f8fafc;
-  --el-table-border-color: #f1f5f9;
+  --el-table-header-bg-color: var(--xh-bg);
+  --el-table-border-color: var(--xh-fill);
   border-radius: 8px;
   overflow: hidden;
   font-size: 13px;
 }
 .el-table th.el-table__cell {
-  background-color: #f8fafc !important;
+  background-color: var(--xh-bg) !important;
   color: var(--xh-text-2);
   font-weight: 600;
   font-size: 12.5px;
@@ -253,10 +326,10 @@ body {
 }
 .el-table td.el-table__cell {
   padding: 11px 0;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--xh-fill);
 }
 .el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell {
-  background-color: #f8fafc !important;
+  background-color: var(--xh-bg) !important;
 }
 
 /* 控件圆角与质感（现代扁平高质感） */
@@ -285,7 +358,7 @@ body {
   border-radius: 7px !important;
   box-shadow: 0 0 0 1px var(--xh-border) inset !important;
   transition: all 0.15s ease;
-  background-color: #ffffff;
+  background-color: var(--xh-card);
 }
 .el-input__wrapper:hover,
 .el-select__wrapper:hover {
@@ -312,19 +385,19 @@ body {
   border-color: var(--xh-primary-border);
 }
 .el-tag--warning {
-  background-color: #fffbeb;
+  background-color: var(--el-color-warning-light-9);
   color: var(--xh-warning-text);
-  border-color: #fde68a;
+  border-color: var(--el-color-warning-light-7);
 }
 .el-tag--danger {
-  background-color: #fff1f2;
+  background-color: var(--el-color-danger-light-9);
   color: var(--xh-danger);
-  border-color: #fecdd3;
+  border-color: light-dark(#fecdd3, var(--el-color-danger-light-7));
 }
 .el-tag--info {
-  background-color: #f1f5f9;
+  background-color: var(--xh-fill);
   color: var(--xh-text-2);
-  border-color: #e2e8f0;
+  border-color: var(--xh-border);
 }
 
 /* 独立徽章 */
@@ -353,11 +426,11 @@ body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: var(--xh-border-strong);
   border-radius: var(--xh-radius-pill);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: var(--xh-disabled);
 }
 
 .json-box {
@@ -472,7 +545,7 @@ body {
 }
 
 .item-card-dropdown .el-dropdown-menu__item.is-danger:hover {
-  background-color: #fff1f2 !important;
+  background-color: var(--el-color-danger-light-9) !important;
   color: var(--xh-danger) !important;
 }
 
@@ -526,7 +599,7 @@ body {
     width: 94vw !important;
   }
   .el-drawer.rtl,
-  .el-drawer.ltr {
+  .el-drawer.ltr:not(.menu-drawer) {
     width: 100vw !important;
   }
   .el-form--label-left .el-form-item,

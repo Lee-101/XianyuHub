@@ -24,7 +24,9 @@ import ShipDialog from '@/components/ShipDialog.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import ListPager from '@/components/ListPager.vue'
 import { useAccountsStore } from '@/stores/accounts'
+import { useAuthStore } from '@/stores/auth'
 import { useMobile } from '@/composables/useMobile'
+import { positiveId } from '@/utils/desktopNotifications'
 import { NEEDS_ACTION_STATUSES, fmtMoney, fmtRelative, fmtTime, itemUrl, orderStatusMap } from '@/utils/format'
 
 // 买家分析：发货前看看这个买家靠不靠谱
@@ -36,10 +38,13 @@ function openBuyerRisk(o: Order) {
 const route = useRoute()
 const router = useRouter()
 const accounts = useAccountsStore()
+const auth = useAuthStore()
+const operationsAccounts = computed(() => accounts.list.filter(({ id }) => auth.hasStoreRole('operations', id)))
+const syncAccountId = computed(() => filter.account_id ?? (operationsAccounts.value.length === 1 ? operationsAccounts.value[0]?.id : undefined))
 const realtime = useRealtimeStore()
 const isMobile = useMobile()
 
-const expiredAccounts = computed(() => accounts.list.filter((a) => a.status === 'need_login'))
+const expiredAccounts = computed(() => auth.isStaff ? [] : accounts.list.filter((a) => a.status === 'need_login'))
 
 function isAccountExpired(accountId?: number) {
   if (!accountId) return false
@@ -60,15 +65,28 @@ const syncing = ref(false)
 const page = ref(1)
 const pageSize = ref(50)
 const total = ref(0)
+let loadRequest = 0
 const busy = reactive<Record<string, boolean>>({})
 const filter = reactive({
   account_id: (route.query.account_id ? Number(route.query.account_id) : undefined) as number | undefined,
   status: (typeof route.query.status === 'string' ? route.query.status : '') as string,
   q: typeof route.query.q === 'string' ? route.query.q : '',
 })
+const itemFilter = computed(() => typeof route.query.item_id === 'string' ? route.query.item_id : undefined)
+const orderFilter = computed(() => positiveId(route.query.order))
 
 watch(
-  () => [route.query.status, route.query.account_id, route.query.q],
+  operationsAccounts,
+  (list) => {
+    if (!filter.account_id && !route.query.account_id && list.length === 1) {
+      filter.account_id = list[0].id
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => [route.query.status, route.query.account_id, route.query.q, itemFilter.value, orderFilter.value],
   ([newStatus, newAccId, newQ]) => {
     filter.status = typeof newStatus === 'string' ? newStatus : ''
     filter.account_id = newAccId ? Number(newAccId) : undefined
@@ -78,15 +96,19 @@ watch(
 )
 
 async function load(p = 1) {
+  const request = ++loadRequest
   loading.value = true
   try {
     const res = await listOrders({
       account_id: filter.account_id,
+      order_pk: orderFilter.value,
+      item_id: itemFilter.value,
       status: filter.status || undefined,
       q: filter.q.trim() || undefined,
       limit: pageSize.value,
       offset: (p - 1) * pageSize.value,
     })
+    if (request !== loadRequest) return
     // 当前页被删空（如筛选条件变化导致总数减少）时回退到最后一页
     const last = Math.max(1, Math.ceil(res.total / pageSize.value))
     if (!res.items.length && p > last) return await load(last)
@@ -94,7 +116,7 @@ async function load(p = 1) {
     total.value = res.total
     page.value = p
   } finally {
-    loading.value = false
+    if (request === loadRequest) loading.value = false
   }
 }
 
@@ -383,6 +405,7 @@ async function markResolved(o: Order) {
 const detail = reactive({ open: false, loading: false, order: null as Order | null, deliveries: [] as DeliveryRecord[] })
 
 async function openDetail(o: Order) {
+  if (auth.isStaff) return
   Object.assign(detail, { open: true, loading: true, order: o, deliveries: [] })
   try {
     const r = await getOrder(o.id)
@@ -401,16 +424,30 @@ async function openDetail(o: Order) {
         <h2>订单管理</h2>
       </div>
       <div class="toolbar">
+        <el-link
+          :href="router.resolve({ path: '/operations', query: { lesson: 'fulfillment' } }).href"
+          type="primary"
+          target="_blank"
+          rel="noopener"
+        >
+          发货售后指南
+        </el-link>
         <el-button :icon="Refresh" :loading="loading" round @click="load(page)">刷新列表</el-button>
       </div>
     </div>
 
     <el-card shadow="never" class="filters-card">
       <div class="toolbar">
+        <el-tag v-if="orderFilter" closable @close="router.replace({ query: { ...route.query, order: undefined } })">
+          通知关联订单
+        </el-tag>
+        <el-tag v-if="itemFilter" closable @close="router.replace({ query: { ...route.query, item_id: undefined } })">
+          商品 {{ itemFilter }}
+        </el-tag>
         <el-select v-model="filter.account_id" clearable placeholder="全部闲鱼账号" class="w180" @change="load()">
-          <el-option v-for="a in accounts.list" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
+          <el-option v-for="a in operationsAccounts" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
         </el-select>
-        <el-button type="primary" :icon="Refresh" :loading="syncing" :disabled="!filter.account_id" @click="sync">
+        <el-button v-if="!auth.isStaff" type="primary" :icon="Refresh" :loading="syncing" :disabled="!syncAccountId" @click="sync">
           同步最新订单
         </el-button>
         <el-select v-model="filter.status" clearable placeholder="全部订单状态" class="w150" @change="load()">
@@ -454,7 +491,7 @@ async function openDetail(o: Order) {
           <template #empty>
             <div class="orders-empty-box">
               <el-empty description="暂无符合条件的订单记录">
-                <el-button v-if="filter.account_id" :icon="Refresh" :loading="syncing" type="primary" @click="sync">
+                <el-button v-if="!auth.isStaff && filter.account_id" :icon="Refresh" :loading="syncing" type="primary" @click="sync">
                   立即同步此账号订单
                 </el-button>
               </el-empty>
@@ -464,7 +501,8 @@ async function openDetail(o: Order) {
           <el-table-column label="订单编号" min-width="180">
             <template #default="{ row }">
               <div class="order-id-row">
-                <el-link type="primary" class="font-semibold mono" @click="openDetail(row as Order)">
+                <span v-if="auth.isStaff" class="font-semibold mono">{{ row.order_id }}</span>
+                <el-link v-else type="primary" class="font-semibold mono" @click="openDetail(row as Order)">
                   {{ row.order_id }}
                 </el-link>
               </div>
@@ -473,7 +511,7 @@ async function openDetail(o: Order) {
                   {{ accounts.nameOf(row.account_id) }}
                 </span>
                 <el-tag
-                  v-if="isAccountExpired(row.account_id)"
+                  v-if="!auth.isStaff && isAccountExpired(row.account_id)"
                   size="small"
                   type="danger"
                   class="acc-expired-tag pointer"
@@ -540,7 +578,7 @@ async function openDetail(o: Order) {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" :width="isMobile ? 110 : 156" :fixed="isMobile ? undefined : 'right'">
+          <el-table-column v-if="!auth.isStaff" label="操作" :width="isMobile ? 110 : 156" :fixed="isMobile ? undefined : 'right'">
             <template #default="{ row }">
               <div class="compact-ops">
                 <!-- 动态最迫切主操作 -->
@@ -1033,7 +1071,7 @@ h4 {
 }
 .preview {
   margin-top: 6px;
-  background: #f8fafc;
+  background: var(--xh-bg);
   border: 1px solid #f1f5f9;
   border-radius: 6px;
   padding: 8px 10px;
@@ -1043,7 +1081,7 @@ h4 {
   word-break: break-all;
 }
 .quick-bind-summary {
-  background: #f8fafc;
+  background: var(--xh-bg);
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   padding: 12px 14px;

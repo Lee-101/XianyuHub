@@ -4,6 +4,7 @@ import asyncio
 import random
 import re
 import time
+import weakref
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -42,14 +43,131 @@ from app.runtime import get_runtime
 from app.workers.im_gateway import get_im_manager
 
 _pending: dict[tuple[int, str], asyncio.Task] = {}
-# 同一条消息（重连后服务端重推的帧）只处理一次：(账号, 会话, 发送者, 发送时间, 文本) → 收到时间
+# 同一条消息重推只处理一次。订单通知还要区分订单号，同一时刻可能收到相同文案。
 _seen_events: dict[tuple, float] = {}
 SEEN_TTL = 600
 # 发送时间早于这么久的消息只入库、不自动回复（断线重连后补推的历史消息，回复已经没有意义）
 STALE_REPLY_SECONDS = 600
 _tasks: set[asyncio.Task] = set()
 _recent_sent: dict[tuple[int, str], list[tuple[str, float]]] = {}
+_conv_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 ECHO_WINDOW = 120
+MAX_REGEX_LEN = 200
+MAX_REGEX_REPEAT = 50
+_BARGAIN_OFFER_NOTE_RE = re.compile(r"本轮议价报价 ¥(\d+(?:\.\d+)?)")
+_BARGAIN_ACCEPT_NOTE_RE = re.compile(r"同意买家出价 ¥(\d+(?:\.\d+)?)")
+
+
+def _conv_lock(conv_id: int) -> asyncio.Lock:
+    lock = _conv_locks.get(conv_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _conv_locks[conv_id] = lock
+    return lock
+
+
+def _read_brace_quantifier(pattern: str, pos: int) -> tuple[int, int, int | None] | None:
+    """解析 {m} / {m,} / {m,n}，返回 (end_index, min_rep, max_rep)；不是合法量词时返回 None。"""
+    m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[pos:])
+    if not m:
+        return None
+    low = int(m.group(1))
+    high = low if m.group(2) is None else (None if m.group(2) == "" else int(m.group(2)))
+    return pos + m.end(), low, high
+
+
+def is_unsafe_regex(pattern: str) -> str | None:
+    """校验关键词正则，拒绝过长、语法无效、反向引用以及可能引发回溯爆炸的嵌套量词。返回错误原因或 None。"""
+    if len(pattern) > MAX_REGEX_LEN:
+        return f"正则表达式长度不能超过 {MAX_REGEX_LEN} 个字符"
+    try:
+        re.compile(pattern)
+    except re.error as e:
+        return f"正则表达式语法无效：{e}"
+
+    stack: list[list[bool]] = []  # [has_quantifier, has_alternation]
+    in_class = False
+    i = 0
+    n = len(pattern)
+    last_closed: list[bool] | None = None
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < n and pattern[i + 1].isdigit() and pattern[i + 1] != "0":
+                return "正则表达式不支持反向引用"
+            i += 2
+            last_closed = None
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            last_closed = None
+            i += 1
+            continue
+        if ch == "(":
+            stack.append([False, False])
+            last_closed = None
+            i += 1
+            continue
+        if ch == ")":
+            closed = stack.pop() if stack else [False, False]
+            if stack:
+                stack[-1][0] = stack[-1][0] or closed[0]
+            last_closed = closed
+            i += 1
+            continue
+        if ch == "|":
+            if stack:
+                stack[-1][1] = True
+            last_closed = None
+            i += 1
+            continue
+        is_rep = False
+        unbounded_or_multi = False
+        if ch in ("+", "*"):
+            is_rep = True
+            unbounded_or_multi = True
+            i += 1
+        elif ch == "{":
+            brace = _read_brace_quantifier(pattern, i)
+            if brace is not None:
+                end_pos, low, high = brace
+                if low > MAX_REGEX_REPEAT or (high is not None and high > MAX_REGEX_REPEAT):
+                    return f"正则表达式重复次数不能超过 {MAX_REGEX_REPEAT}"
+                is_rep = True
+                unbounded_or_multi = high is None or high >= 2
+                i = end_pos
+            else:
+                last_closed = None
+                i += 1
+                continue
+        else:
+            last_closed = None
+            i += 1
+            continue
+
+        if is_rep:
+            if unbounded_or_multi and last_closed is not None and (last_closed[0] or last_closed[1]):
+                return "正则表达式包含嵌套量词或重复分支，存在回溯超时风险"
+            if stack:
+                stack[-1][0] = True
+            last_closed = None
+    return None
+
+
+def parse_suggestion_bargain(note: str | None) -> tuple[str, float] | None:
+    """从建议备注中解析本轮议价动作和报价（用于零迁移推进议价状态）。"""
+    if not note:
+        return None
+    if m := _BARGAIN_OFFER_NOTE_RE.search(note):
+        return ("offer", float(m.group(1)))
+    if m := _BARGAIN_ACCEPT_NOTE_RE.search(note):
+        return ("accept", float(m.group(1)))
+    return None
 
 
 def _spawn(coro) -> asyncio.Task:  # noqa: ANN001
@@ -146,7 +264,7 @@ async def save_message(
     conv.last_message = text[:200]
     conv.last_message_at = datetime.now(UTC)
     if direction == "in" and not is_system:
-        conv.unread += 1
+        conv.unread = Conversation.unread + 1
     return msg
 
 
@@ -172,7 +290,7 @@ async def handle_event(account_id: int, ev: ImEvent) -> None:
         now = time.time()
         for k in [k for k, t in _seen_events.items() if now - t > SEEN_TTL]:
             _seen_events.pop(k, None)
-        key = (account_id, ev.cid, ev.sender_id, ev.created_at.timestamp(), ev.text)
+        key = (account_id, ev.cid, ev.sender_id, ev.created_at.timestamp(), ev.text, ev.order_id)
         if key in _seen_events:
             return  # 重复推送
         _seen_events[key] = now
@@ -332,8 +450,10 @@ async def match_rule(
             if rule.match == "exact" and t == k:
                 hit_len = max(hit_len, len(k))
             elif rule.match == "regex":
+                if is_unsafe_regex(kw) is not None:
+                    continue
                 try:
-                    m = re.search(kw, text, re.IGNORECASE)
+                    m = re.search(kw, text[:2000], re.IGNORECASE)
                 except re.error:
                     m = None
                 if m:
@@ -601,6 +721,11 @@ async def trial_reply(account_id: int, text: str, item_id: str | None = None) ->
 
 
 async def auto_reply(conv_id: int) -> dict[str, Any]:
+    async with _conv_lock(conv_id):
+        return await _auto_reply_locked(conv_id)
+
+
+async def _auto_reply_locked(conv_id: int) -> dict[str, Any]:
     async with session_factory()() as s:
         conv = await s.get(Conversation, conv_id)
         if conv is None:
@@ -641,12 +766,19 @@ async def auto_reply(conv_id: int) -> dict[str, Any]:
             ),
         )
     if action == "suggest" and plan.get("text"):
+        note_parts = [p for p in (plan.get("note", ""),) if p]
+        if "bargain" in plan:
+            b = plan["bargain"]
+            if b["action"] == BargainAction.ACCEPT:
+                note_parts.append(f"同意买家出价 ¥{b['offer']:g}")
+            else:
+                note_parts.append(f"本轮议价报价 ¥{b['offer']:g}")
         async with session_factory()() as s:
             sug = ReplySuggestion(
                 conversation_id=conv_id,
                 text=plan["text"],
                 intent=str(plan.get("intent", "")),
-                note=plan.get("note", ""),
+                note=" · ".join(note_parts),
             )
             s.add(sug)
             await s.commit()

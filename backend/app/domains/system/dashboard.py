@@ -8,10 +8,11 @@ from sqlalchemy import func, select
 
 from app.core.deps import CurrentUser, SessionDep
 from app.domains.account.models import RiskEvent, XyAccount
-from app.domains.account.service import accessible_account_ids
+from app.domains.account.service import accessible_account_ids, get_account_for
 from app.domains.buyer.models import MonitorTask, TaskResult
 from app.domains.message.models import ChatMessage
 from app.domains.order.models import Order, OrderState
+from app.domains.system.dashboard_growth import GrowthPeriod, dashboard_growth
 from app.goofish.gateway import account_key
 from app.goofish.guard.guard import AccountState
 from app.intelligence.llm import get_llm
@@ -26,6 +27,18 @@ def _today_start() -> datetime:
     # 以北京时间零点为界
     now = datetime.now(UTC) + timedelta(hours=8)
     return now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+
+
+@router.get("/dashboard/growth")
+async def growth(
+    user: CurrentUser, session: SessionDep, period: GrowthPeriod = "week", account_id: int | None = None
+) -> dict:
+    if account_id is None:
+        ids = await accessible_account_ids(session, user)
+    else:
+        account = await get_account_for(session, user, account_id)
+        ids = [account.id]
+    return await dashboard_growth(session, ids, period, datetime.now(UTC))
 
 
 @router.get("/dashboard")

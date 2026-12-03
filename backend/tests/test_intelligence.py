@@ -123,6 +123,44 @@ def test_guardrails_catch_chinese_numerals_and_bare_small_offers():
     assert not detect_injection("还在吗")
 
 
+def test_guardrails_block_obfuscation_slang_discounts_and_keep_comma_decimals():
+    # 口语/黑话/全角/财务大写/逐位念法/折扣绕过均须拦截
+    for bad in [
+        "优惠价 199 元出给你",
+        "包邮 199 元卖你",
+        "亲 500米拍吧",
+        "亲诚心要的话 500 拿走吧",
+        "五零零元出给你",
+        "伍佰元出给你",
+        "给你打五折，直接拍",
+        "半价出给你",
+        "５００元出给你",
+    ]:
+        assert not check_reply(bad, floor_price=1000).ok, bad
+    # 站外导流全角/零宽/分隔手机号均须拦截
+    for off in ["找我ｖｘ：abc123456", "找微\u200b信abc12345", "电话138-1234-5678", "138 1234 5678"]:
+        assert "off_platform" in check_reply(off).violations, off
+    # 千分位带小数的合规高价不得误杀
+    assert check_reply("¥1,200.50出给你", floor_price=1000).ok
+    assert parse_cn_number("五零零") == 500 and parse_cn_number("伍佰") == 500
+
+
+async def test_compose_reply_enforces_round_offer_not_early_floor():
+    from app.domains.message.agent import ReplyContext, compose_reply
+
+    class FloorLeakingLLM:
+        available = True
+
+        async def complete_json(self, *args, **kwargs):
+            return SimpleNamespace(reply="800元出给你", need_human=False, reason="")
+
+    ctx = ReplyContext(item_title="相机", item_desc="", knowledge="", history=[], item_price=1000, floor_price=800)
+    decision = decide(BargainPolicy(list_price=1000, floor_price=800, max_rounds=3), BargainState(), "能便宜吗")
+    assert decision.offer == 920
+    reply = await compose_reply(FloorLeakingLLM(), ctx, Intent.BARGAIN, "能便宜吗", decision)
+    assert not reply.used_llm and "920" in (reply.text or "")
+
+
 # ------------------------------------------------------------------ pricing / rules
 def test_pricing():
     prices = [3000, 3100, 3200, 3250, 3300, 3400, 3500, 3600, 99999, 1]

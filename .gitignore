@@ -47,3 +47,6 @@ GEMINI.md
 
 # 内部设计文档（调研、规划、架构、UI 规范等，仅本地保留）
 docs/design/
+
+HANDOFF.md
+/backend/app/domains/operations/materials/

@@ -104,20 +104,19 @@ def parse_message(message: Any) -> ImEvent:
     reminder = body.get("10") if isinstance(body.get("10"), dict) else None
     if reminder and "reminderContent" in reminder:
         text = str(reminder.get("reminderContent") or "")
-        is_system = text.startswith("[") and text.endswith("]")
-        notice = classify_notice(text) if is_system else SystemNotice.NONE
         content_blob = dig(body, "6", "3", "5")
         content_type = _content_type(content_blob)
-        if is_system and notice == SystemNotice.NONE and content_type in USER_CONTENT_TYPES:
-            is_system = False  # 买家发的图片等，提醒文案也是「[图片]」这样的方括号形式
-        if not is_system and isinstance(content_blob, str) and "dxCard" in content_blob:
-            is_system = True
-            notice = classify_notice(content_blob)
-        elif not is_system and (
-            (content_type is not None and content_type not in USER_CONTENT_TYPES)
-            or any(m in text for m in PLATFORM_TIP_MARKERS)
-        ):
-            is_system = True
+        is_system = False
+        notice = SystemNotice.NONE
+        if content_type not in USER_CONTENT_TYPES:
+            has_card = isinstance(content_blob, str) and "dxCard" in content_blob
+            is_system = (text.startswith("[") and text.endswith("]")) or has_card or (
+                content_type is not None or any(m in text for m in PLATFORM_TIP_MARKERS)
+            )
+            if is_system:
+                notice = classify_notice(text)
+                if notice == SystemNotice.NONE and has_card:
+                    notice = classify_notice(content_blob)
         return ImEvent(
             type=ImEventType.CHAT,
             cid=_strip_cid(body.get("2")),

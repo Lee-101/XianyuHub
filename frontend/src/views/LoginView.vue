@@ -18,13 +18,15 @@ const rules: FormRules = {
 }
 
 async function submit() {
+  if (loading.value) return
   if (!(await formRef.value?.validate().catch(() => false))) return
   loading.value = true
   try {
     await auth.login(form.username.trim(), form.password)
     ElMessage.success('登录成功')
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/dashboard'
-    router.replace(redirect.startsWith('/') && !redirect.startsWith('/login') ? redirect : '/dashboard')
+    const safeRedirect = redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.startsWith('/login')
+    router.replace(safeRedirect ? redirect : '/dashboard')
   } catch {
     /* 错误提示由拦截器处理 */
   } finally {
@@ -55,7 +57,6 @@ async function submit() {
             :prefix-icon="Lock"
             show-password
             autocomplete="current-password"
-            @keyup.enter="submit"
           />
         </el-form-item>
         <el-button type="primary" :loading="loading" class="submit" native-type="submit">登录</el-button>
@@ -80,7 +81,7 @@ async function submit() {
 .login-card {
   width: 100%;
   max-width: 380px;
-  background: #fff;
+  background: var(--xh-card);
   border-radius: 14px;
   padding: 32px 28px 24px;
   box-shadow: 0 10px 40px rgba(31, 35, 41, 0.08);

@@ -100,8 +100,12 @@ class RiskGuard:
 
     async def trip(self, key: str, reason: str, punish_url: str | None = None) -> None:
         """触发保护：有验证链接进入 CIRCUIT_OPEN 等待人工；无验证链接进入 COOLDOWN 短期避险。"""
-        s = get_settings()
         rt = self._rt[key]
+        if rt.state == AccountState.DISABLED or (
+            not punish_url and rt.state in (AccountState.CIRCUIT_OPEN, AccountState.NEED_LOGIN)
+        ):
+            return
+        s = get_settings()
         rt.strikes += 1
         rt.last_error = reason
         rt.punish_url = punish_url
@@ -163,7 +167,8 @@ class RiskGuard:
     # ------------------------------------------------------------ 执行
     async def run(self, key: str, action: Action, fn: Callable[[], Awaitable[T]]) -> T:
         policy = policies()[action]
-        self._check(key, policy.requires_login and key != ANON)
+        requires_login = policy.requires_login and key != ANON
+        self._check(key, requires_login)
         rt = self._rt[key]
         if rt.state == AccountState.COOLDOWN or (key == ANON and rt.state == AccountState.CIRCUIT_OPEN):
             # 冷却结束：本次调用作为探活。走 set_state 通知监听者（落库、重启 IM），
@@ -184,7 +189,9 @@ class RiskGuard:
 
         if policy.exclusive:
             async with rt.lock:
+                self._check(key, requires_login)
                 return await self._invoke(key, fn)
+        self._check(key, requires_login)
         return await self._invoke(key, fn)
 
     async def _invoke(self, key: str, fn: Callable[[], Awaitable[T]]) -> T:
@@ -197,14 +204,16 @@ class RiskGuard:
             raise
         except SessionExpiredError as e:
             rt.failures += 1
-            rt.last_error = str(e)
-            await self.set_state(key, AccountState.NEED_LOGIN, "登录态失效")
+            if rt.state not in (AccountState.DISABLED, AccountState.CIRCUIT_OPEN):
+                rt.last_error = str(e)
+                await self.set_state(key, AccountState.NEED_LOGIN, "登录态失效")
             raise
         except RateLimitedError as e:
             rt.failures += 1
-            rt.state = AccountState.COOLDOWN
-            rt.cooldown_until = time.time() + 300
-            await self._notify(key, f"平台限流：{e}")
+            if rt.state in (AccountState.ACTIVE, AccountState.COOLDOWN):
+                rt.state = AccountState.COOLDOWN
+                rt.cooldown_until = max(rt.cooldown_until, time.time() + 300)
+                await self._notify(key, f"平台限流：{e}")
             raise
         rt.successes += 1
         if rt.failures:

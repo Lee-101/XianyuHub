@@ -1,5 +1,6 @@
 import asyncio
 import re
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -8,6 +9,7 @@ from sqlalchemy import select
 
 from app.core.db import session_factory
 from app.core.events import Topics, bus
+from app.domains.account.models import XyAccount
 from app.domains.goods.models import MyItem
 from app.domains.message import service
 from app.domains.message.models import ChatMessage, Conversation, MessageSource, ReplySuggestion
@@ -102,6 +104,60 @@ async def receive(account_id, ev):
     await service.handle_event(account_id, ev)
     await service.drain()
     await bus.drain()
+
+
+async def test_inbox_pending_and_read_through_survive_interleaved_messages(admin_client):
+    async with session_factory()() as session:
+        shop = XyAccount(owner_id=1, unb="pending-inbox", device_id="pending-inbox")
+        session.add(shop)
+        await session.flush()
+        convo = Conversation(account_id=shop.id, cid="active", peer_name="买家")
+        other = Conversation(account_id=shop.id, cid="other")
+        session.add_all([convo, other])
+        await session.flush()
+        first = await service.save_message(session, convo, direction="in", source=MessageSource.BUYER, text="有现货吗")
+        other_message = await service.save_message(
+            session, other, direction="out", source=MessageSource.WEB_MANUAL, text="已处理",
+        )
+        await session.commit()
+
+    url = "/api/v1/messages/conversations"
+    read_url = f"{url}/{convo.id}/read"
+    snapshot = await admin_client.get(f"{url}/{convo.id}/messages")
+    assert snapshot.json()[-1]["id"] == first.id
+    await receive(shop.id, chat("还有多大尺寸", cid=convo.cid))
+    async with session_factory()() as session:
+        stored = await session.get(Conversation, convo.id)
+        await service.save_message(session, stored, direction="out", source=MessageSource.DELIVERY, text="自动发货通知")
+        await session.commit()
+
+    wrong = await admin_client.post(read_url, params={"through_id": other_message.id})
+    assert wrong.status_code == 400
+    read = await admin_client.post(read_url, params={"through_id": first.id})
+    assert read.status_code == 204
+    pending = await admin_client.get(url, params={"needs_reply": True, "limit": 1})
+    assert pending.headers["X-Total-Count"] == "1"
+    assert [(row["id"], row["unread"], row["needs_reply"]) for row in pending.json()] == [(convo.id, 1, True)]
+
+    current = (await admin_client.get(f"{url}/{convo.id}/messages")).json()
+    assert (await admin_client.post(read_url, params={"through_id": current[-1]["id"]})).status_code == 204
+    assert (await admin_client.post(read_url, params={"through_id": first.id})).status_code == 204
+    pending = (await admin_client.get(url, params={"needs_reply": True})).json()
+    assert len(pending) == 1 and pending[0]["unread"] == 0
+
+    async with session_factory()() as session:
+        stored = await session.get(Conversation, convo.id)
+        await service.save_message(session, stored, direction="out", source=MessageSource.SELLER_APP, text="宽30厘米")
+        await service.save_message(
+            session, stored, direction="in", source=MessageSource.SYSTEM, text="提醒", is_system=True,
+        )
+        await session.commit()
+    empty = await admin_client.get(url, params={"needs_reply": True})
+    assert empty.json() == [] and empty.headers["X-Total-Count"] == "0"
+
+    await receive(shop.id, chat("可以包邮吗", cid=convo.cid))
+    new_pending = (await admin_client.get(url, params={"needs_reply": True})).json()
+    assert [(row["id"], row["unread"]) for row in new_pending] == [(convo.id, 1)]
 
 
 class PriceEchoLLM:
@@ -246,6 +302,19 @@ async def test_manual_send_and_dry_run(admin_client, im):
     assert plan["bargain"]["offer"] == 920 and plan["action"] == "send"
     status_ = (await admin_client.get("/api/v1/messages/im-status")).json()
     assert status_["accounts"][str(account_id)]["connected"]
+
+
+async def test_manual_send_timeout_preserves_uncertainty(admin_client, im, monkeypatch):
+    account_id, _ = im
+    await receive(account_id, chat("在吗"))
+    conv_id = (await admin_client.get("/api/v1/messages/conversations")).json()[0]["id"]
+    send = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(service, "im_send", send)
+    response = await admin_client.post(f"/api/v1/messages/conversations/{conv_id}/send", json={"text": "在的"})
+    assert response.status_code == 504 and "发送结果未知" in response.json()["detail"]
+    send.assert_awaited_once()
+    messages = (await admin_client.get(f"/api/v1/messages/conversations/{conv_id}/messages")).json()
+    assert [msg["direction"] for msg in messages] == ["in"]
 
 
 async def test_conversation_context(admin_client, im):

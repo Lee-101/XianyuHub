@@ -184,8 +184,8 @@ async def seller_profile(
 
 
 # ---------------------------------------------------------------- 主流程
-async def run_task(task_id: int, account_id: int | None = None, *, manual: bool = False) -> RunStats:
-    """manual 允许手动运行未开启定时的任务；account_id 仅影响本次请求，不改任务设置。"""
+async def run_task(task_id: int, *, manual: bool = False) -> RunStats:
+    """手动运行允许未开启定时的任务，所有运行都使用任务保存的请求通道。"""
     lock = task_lock(task_id)
     if lock.locked():
         logger.info("任务 {} 正在运行，跳过本次触发", task_id)
@@ -199,13 +199,13 @@ async def run_task(task_id: int, account_id: int | None = None, *, manual: bool 
             logger.info("任务 {} 正在其他进程运行，跳过本次触发", task_id)
             return RunStats(notes=["已在其他进程运行"])
         try:
-            return await _run(task_id, account_id, manual=manual)
+            return await _run(task_id, manual=manual)
         finally:
             if cluster and token:
                 await cluster.unlock(f"buyer.task.{task_id}", token)
 
 
-async def _run(task_id: int, account_id: int | None = None, *, manual: bool = False) -> RunStats:
+async def _run(task_id: int, *, manual: bool = False) -> RunStats:
     stats = RunStats()
     async with session_factory()() as s:
         task = await s.get(MonitorTask, task_id)
@@ -219,8 +219,6 @@ async def _run(task_id: int, account_id: int | None = None, *, manual: bool = Fa
             stats.notes.append("等待风控退避重试")
             return stats
         owner_id = task.owner_id
-    if account_id is not None:
-        task.account_id = account_id  # 会话已关闭，只影响本次运行，不会写回数据库
     channel = task.account_id
     try:
         await _collect_and_evaluate(task, stats)
@@ -262,8 +260,8 @@ async def _run(task_id: int, account_id: int | None = None, *, manual: bool = Fa
         await bus.publish(Topics.BUYER_TASK_CHANGED, {"task_id": task_id})
     if status == "risk" and failures == RISK_ALERT_AFTER:
         tip = (
-            "匿名通道可能被闲鱼限制了你当前网络的 IP。可以在任务设置里把「搜索账号」改成你的闲鱼账号，"
-            "或换个网络；系统会继续在后台自动重试。"
+            "闲鱼暂时限制了匿名通道。已开启定时的任务会在保护期结束后重试。"
+            "如需使用店铺号，请在任务设置里明确选择「搜索账号」。"
             if anonymous
             else "该账号可能被闲鱼临时限制了搜索。系统会继续在后台自动重试，长时间不恢复请到「账号」页检查。"
         )
@@ -331,7 +329,7 @@ async def _collect_and_evaluate(task: MonitorTask, stats: RunStats) -> None:
                 personal_only=task.personal_only,
                 free_shipping=task.free_shipping,
             )
-            result = await gateway.search_items(q, task.account_id)
+            result = await gateway.search_items(q, task.account_id, browser_fallback=False)
             for item in result.items:
                 seen.setdefault(item.item_id, item)
             if not result.has_more:

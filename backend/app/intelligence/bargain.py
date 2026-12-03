@@ -67,11 +67,13 @@ class BargainDecision:
 
 
 _OFFER = re.compile(r"(\d+(?:\.\d+)?)\s*(元|块|米|w|万|k)?", re.IGNORECASE)
-_OFFER_HINT = re.compile(r"(元|块|米|出|给|收|能不能|行不行|可以吗|可不可以|包邮|最多|最低|少|便宜)")
+_OFFER_HINT = re.compile(r"(元|块|米|出|给|收|能不能|行不行|可以吗|可不可以|包邮|最多|最低|少|便宜|减|优惠|刀|砍|让)")
+_SELLER_PRICE_PREFIX = re.compile(r"(标价?|挂价?|原价|卖价|售价|写着|上面写|定价)\s*$")
+_DISCOUNT_DELTA_PREFIX = re.compile(r"(少|便宜|减|优惠|刀|砍|让)\s*(?:个|了|我)?\s*$")
 
 
 def extract_buyer_offer(text: str, list_price: float) -> float | None:
-    """从买家消息中提取出价。只接受在标价 10%~120% 区间内、带价格语境的数字。"""
+    """从买家消息中提取出价。跳过复述标价，换算让价幅度，只接受在标价 10%~120% 区间内、带价格语境的数字。"""
     candidates = []
     for m in _OFFER.finditer(text):
         value = float(m.group(1))
@@ -80,21 +82,29 @@ def extract_buyer_offer(text: str, list_price: float) -> float | None:
             value *= 10000
         elif unit == "k":
             value *= 1000
+        prefix = text[max(0, m.start() - 6) : m.start()]
+        if _SELLER_PRICE_PREFIX.search(prefix):
+            continue
         context = text[max(0, m.start() - 4) : m.end() + 4]
         if not (unit or _OFFER_HINT.search(context)):
             continue
+        if _DISCOUNT_DELTA_PREFIX.search(prefix) and 0 < value <= list_price * 0.5:
+            value = round(list_price - value, 2)
         if list_price * 0.1 <= value <= list_price * 1.2:
             candidates.append(value)
     return candidates[-1] if candidates else None
 
 
-def _round(value: float, unit: float, floor: float) -> float:
-    """按 unit 取整，且结果永远不低于底价（低于时向上取整）。"""
+def _round(value: float, unit: float, floor: float, ceiling: float | None = None) -> float:
+    """按 unit 取整，且结果永远不低于底价、不高于标价上限，同时避免浮点尾数。"""
     if unit <= 0:
-        return max(round(value, 2), floor)
-    rounded = float(int(value / unit + 0.5) * unit)
-    if rounded < floor:
-        rounded = float(math.ceil(floor / unit) * unit)
+        rounded = round(max(value, floor), 2)
+    else:
+        rounded = round(float(int(value / unit + 0.5) * unit), 2)
+        if rounded < floor:
+            rounded = round(float(math.ceil(floor / unit) * unit), 2)
+    if ceiling is not None and rounded > ceiling:
+        rounded = round(max(floor, ceiling), 2)
     return rounded
 
 
@@ -107,7 +117,7 @@ def decide(
 ) -> BargainDecision:
     p = policy
     buyer_offer = extract_buyer_offer(buyer_text, p.list_price)
-    last = state.last_offer if state.last_offer is not None else p.list_price
+    last = min(state.last_offer, p.list_price) if state.last_offer is not None else p.list_price
     hot = want_cnt is not None and want_cnt >= p.hot_want_threshold
     notes: list[str] = []
 
@@ -115,7 +125,7 @@ def decide(
         return BargainDecision(BargainAction.ACCEPT, buyer_offer, True, buyer_offer, state.rounds, notes=["接近标价"])
 
     if state.rounds >= p.max_rounds:
-        final = _round(max(p.floor_price, last), p.round_to, p.floor_price)
+        final = _round(max(p.floor_price, last), p.round_to, p.floor_price, p.list_price)
         if buyer_offer is not None and buyer_offer >= final:
             return BargainDecision(BargainAction.ACCEPT, buyer_offer, True, buyer_offer, state.rounds)
         return BargainDecision(BargainAction.FINAL, final, True, buyer_offer, state.rounds, p.gifts, ["已达最大轮次"])
@@ -125,7 +135,7 @@ def decide(
     if hot:
         step *= 0.5
         notes.append("热门商品，让价减半")
-    offer = _round(max(p.floor_price, last - step), p.round_to, p.floor_price)
+    offer = _round(max(p.floor_price, last - step), p.round_to, p.floor_price, p.list_price)
     rounds_after = state.rounds + 1
     is_final = offer - p.floor_price < max(p.round_to, 0.01) or rounds_after >= p.max_rounds
 

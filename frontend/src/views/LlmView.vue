@@ -33,6 +33,7 @@ import { notifyError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { useMobile } from '@/composables/useMobile'
 import { fmtTime } from '@/utils/format'
+import LlmUsageSettings from '@/components/LlmUsageSettings.vue'
 
 const auth = useAuthStore()
 const isMobile = useMobile()
@@ -40,6 +41,7 @@ const isMobile = useMobile()
 const loading = ref(false)
 const status = ref<LlmStatus | null>(null)
 const providers = ref<LlmProvider[]>([])
+const usageProvider = ref<LlmProvider | null>(null)
 const presets = ref<LlmPreset[]>([])
 const busy = reactive<Record<string, boolean>>({})
 
@@ -932,12 +934,15 @@ async function remove(p: LlmProvider) {
             <div class="provider-actions">
               <el-button link size="small" :loading="busy[`t-${p.id}`]" @click="test(p)">测试</el-button>
               <el-button link size="small" @click="openEdit(p)">编辑</el-button>
+              <el-button link size="small" @click="usageProvider = p">用量查询</el-button>
               <el-button link size="small" type="danger" @click="remove(p)">删除</el-button>
             </div>
           </div>
         </div>
       </div>
     </div>
+
+    <LlmUsageSettings v-if="usageProvider" :provider="usageProvider" @close="usageProvider = null" />
 
     <!-- 3. 添加 / 编辑新服务商模态框 -->
     <el-dialog
@@ -1468,7 +1473,7 @@ async function remove(p: LlmProvider) {
   gap: 16px;
 }
 .preset-selection-panel {
-  background: #f8fafc;
+  background: var(--xh-bg);
   border: 1px solid var(--xh-border);
   border-radius: var(--xh-radius-md);
   padding: 12px 14px;
@@ -1491,7 +1496,7 @@ async function remove(p: LlmProvider) {
 .category-tabs {
   display: flex;
   gap: 4px;
-  background: #eef2f6;
+  background: var(--xh-fill);
   padding: 2px;
   border-radius: 6px;
 }
@@ -1502,16 +1507,16 @@ async function remove(p: LlmProvider) {
   padding: 3px 8px;
   border-radius: 4px;
   cursor: pointer;
-  color: var(--xh-text-muted);
+  color: var(--xh-text-2);
   transition: all 0.15s;
 }
 .category-tab-btn:hover {
   color: var(--xh-text);
 }
 .category-tab-btn.active {
-  background: #ffffff;
-  color: var(--xh-brand);
-  font-weight: 500;
+  background: var(--xh-card);
+  color: var(--xh-text);
+  font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
@@ -1527,32 +1532,32 @@ async function remove(p: LlmProvider) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: #ffffff;
+  background: var(--xh-card);
   border: 1px solid var(--xh-border);
   border-radius: 20px;
   padding: 6px 14px;
   font-size: 12px;
   font-weight: 500;
-  color: #334155;
+  color: var(--xh-text-2);
   cursor: pointer;
   transition: all 0.15s ease;
   user-select: none;
 }
 .preset-pill-btn:hover {
-  border-color: var(--xh-brand);
-  color: var(--xh-brand);
-  background: #f0fdf4;
+  border-color: var(--xh-primary-border);
+  color: var(--xh-text);
+  background: var(--xh-primary-soft);
 }
 .preset-pill-btn.active {
-  background: #0284c7;
-  border-color: #0284c7;
+  background: #0369a1;
+  border-color: #0369a1;
   color: #ffffff;
   font-weight: 600;
   box-shadow: 0 2px 6px rgba(2, 132, 199, 0.28);
 }
 .preset-pill-btn.connected:not(.active) {
-  border-color: #86efac;
-  background: #f0fdf4;
+  border-color: var(--xh-primary-border);
+  background: var(--xh-primary-soft);
 }
 .pill-dot {
   width: 6px;
@@ -1565,7 +1570,7 @@ async function remove(p: LlmProvider) {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #475569;
+  color: var(--xh-text-2);
   background: rgba(2, 132, 199, 0.06);
   padding: 6px 12px;
   border-radius: var(--xh-radius-sm);
@@ -1585,7 +1590,7 @@ async function remove(p: LlmProvider) {
   gap: 6px;
   flex-wrap: wrap;
   padding: 8px 10px;
-  background: #f8fafc;
+  background: var(--xh-bg);
   border: 1px solid var(--xh-border);
   border-radius: var(--xh-radius-sm);
   min-height: 48px;
@@ -1609,12 +1614,12 @@ async function remove(p: LlmProvider) {
 }
 .action-tip {
   font-size: 12px;
-  color: var(--xh-text-muted);
+  color: var(--xh-muted);
 }
 
 .empty-models-hint {
   font-size: 12px;
-  color: var(--xh-text-muted);
+  color: var(--xh-muted);
   padding: 4px;
 }
 
@@ -1623,7 +1628,7 @@ async function remove(p: LlmProvider) {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  background: #f8fafc;
+  background: var(--xh-bg);
   border: 1px dashed var(--xh-border);
   border-radius: var(--xh-radius-sm);
   padding: 8px 10px;
@@ -1638,7 +1643,7 @@ async function remove(p: LlmProvider) {
 .suggest-title {
   font-size: 12px;
   font-weight: 500;
-  color: #475569;
+  color: var(--xh-text-2);
 }
 
 .suggest-actions {
@@ -1655,16 +1660,16 @@ async function remove(p: LlmProvider) {
   user-select: none;
 }
 .link-btn.primary {
-  color: var(--xh-brand);
+  color: var(--xh-text-2);
 }
 .link-btn.primary:hover {
   text-decoration: underline;
 }
 .link-btn.muted {
-  color: #94a3b8;
+  color: var(--xh-disabled);
 }
 .link-btn.muted:hover {
-  color: #64748b;
+  color: var(--xh-muted);
 }
 
 .suggest-chips {
@@ -1682,24 +1687,24 @@ async function remove(p: LlmProvider) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
+  background: var(--xh-card);
+  border: 1px solid var(--xh-border-strong);
   border-radius: 4px;
   padding: 3px 8px;
   font-size: 12px;
-  color: #334155;
+  color: var(--xh-text-2);
   cursor: pointer;
   transition: all 0.15s ease;
   user-select: none;
 }
 .model-chip-btn:hover {
-  border-color: #0284c7;
-  color: #0284c7;
-  background: #f0f9ff;
+  border-color: color-mix(in srgb, #0284c7 60%, var(--xh-border));
+  color: var(--xh-text);
+  background: color-mix(in srgb, #0284c7 12%, var(--xh-card));
 }
 .model-chip-btn.selected {
-  background: #0284c7;
-  border-color: #0284c7;
+  background: #0369a1;
+  border-color: #0369a1;
   color: #ffffff;
   font-weight: 500;
 }

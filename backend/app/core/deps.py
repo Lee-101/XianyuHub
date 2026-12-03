@@ -4,12 +4,13 @@ from collections.abc import Callable
 from typing import Annotated
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
 from app.core.security import COOKIE_SYNC_SCOPE, user_id_from_token
+from app.domains.account.access import accessible_account_ids
 from app.domains.system.models import Role, User
 
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
@@ -17,6 +18,7 @@ _bearer = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
+    request: Request,
     session: SessionDep,
     cred: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> User:
@@ -29,6 +31,10 @@ async def get_current_user(
     user = await session.get(User, user_id)
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在或已停用")
+    if user.role == Role.STAFF:
+        access = getattr(request.scope.get("endpoint"), "staff_access", None)
+        if access is None or (access != "identity" and not await accessible_account_ids(session, user, access)):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "当前店铺岗位没有此权限")
     return user
 
 
@@ -49,6 +55,8 @@ async def get_cookie_sync_user(
     user = await session.get(User, user_id)
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在或已停用")
+    if user.role == Role.STAFF:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "该成员无权维护店铺登录态")
     return user
 
 

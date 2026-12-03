@@ -102,6 +102,8 @@ async def compose_reply(
     floor = ctx.floor_price
     allowed_list: list[float | None] = [ctx.item_price]
     if decision is not None:
+        if floor is not None:
+            floor = max(floor, decision.offer)
         allowed_list.append(decision.offer)
         if decision.action == "accept":
             allowed_list.append(decision.buyer_offer)

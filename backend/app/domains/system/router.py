@@ -2,12 +2,14 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 
 from app.core.deps import AdminUser, CurrentUser, SessionDep
 from app.core.pagination import set_total
 from app.core.security import create_access_token, hash_password, verify_password
+from app.domains.account.access import staff_route, staff_store_roles
+from app.domains.account.models import AccountGrant
 from app.domains.system import service
 from app.domains.system.audit import record_audit
 from app.domains.system.models import AuditLog, Role, User
@@ -34,6 +36,13 @@ class UserOut(BaseModel):
     role: str
     is_active: bool
     last_login_at: datetime | None = None
+    store_roles: dict[int, str] = Field(default_factory=dict)
+
+
+def _validate_password_bytes(v: str | None) -> str | None:
+    if v is not None and len(v.encode("utf-8")) > 72:
+        raise ValueError("密码长度不能超过 72 字节")
+    return v
 
 
 class UserCreate(BaseModel):
@@ -41,16 +50,33 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=8)
     role: Role = Role.MEMBER
 
+    @field_validator("password")
+    @classmethod
+    def _password_bytes(cls, v: str) -> str:
+        assert _validate_password_bytes(v) is not None
+        return v
+
 
 class UserUpdate(BaseModel):
     role: Role | None = None
     is_active: bool | None = None
     password: str | None = Field(default=None, min_length=8)
 
+    @field_validator("password")
+    @classmethod
+    def _password_bytes(cls, v: str | None) -> str | None:
+        return _validate_password_bytes(v)
+
 
 class PasswordChange(BaseModel):
     old_password: str
     new_password: str = Field(min_length=8)
+
+    @field_validator("new_password")
+    @classmethod
+    def _password_bytes(cls, v: str) -> str:
+        assert _validate_password_bytes(v) is not None
+        return v
 
 
 class AuditOut(BaseModel):
@@ -75,15 +101,20 @@ async def login(body: LoginIn, session: SessionDep) -> TokenOut:
         user = await service.authenticate(session, body.username, body.password)
     except service.AuthError as e:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(e)) from e
-    return TokenOut(access_token=create_access_token(user.id, user.role), user=UserOut.model_validate(user))
+    return TokenOut(access_token=create_access_token(user.id, user.role), user=await me(user, session))
 
 
 @router.get("/auth/me", response_model=UserOut)
-async def me(user: CurrentUser) -> User:
-    return user
+@staff_route("identity")
+async def me(user: CurrentUser, session: SessionDep) -> UserOut:
+    out = UserOut.model_validate(user)
+    if user.role == Role.STAFF:
+        out.store_roles = await staff_store_roles(session, user.id)
+    return out
 
 
 @router.post("/auth/password", status_code=204)
+@staff_route("identity")
 async def change_password(body: PasswordChange, user: CurrentUser, session: SessionDep) -> None:
     if not verify_password(body.old_password, user.password_hash):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "原密码错误")
@@ -111,6 +142,12 @@ async def create_api_token(body: ApiTokenIn, user: CurrentUser) -> dict[str, Any
 @router.get("/users", response_model=list[UserOut])
 async def list_users(_: AdminUser, session: SessionDep) -> list[User]:
     return list((await session.execute(select(User).order_by(User.id))).scalars())
+
+
+@router.get("/users/{user_id}/store-grants")
+async def user_store_grants(user_id: int, _: AdminUser, session: SessionDep) -> list[dict]:
+    rows = await session.execute(select(AccountGrant.account_id, AccountGrant.store_role).where(AccountGrant.user_id == user_id))
+    return [{"account_id": account_id, "store_role": store_role} for account_id, store_role in rows]
 
 
 @router.post("/users", response_model=UserOut, status_code=201)

@@ -1,18 +1,28 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { http } from '@/api/http'
 import { listAccounts, type Account } from '@/api/account'
 import type { ImStatus } from '@/api/message'
+import { useAuthStore } from './auth'
 
 /** 账号列表缓存：多个页面需要账号下拉框；同时汇总哪些账号需要卖家处理 */
 export const useAccountsStore = defineStore('accounts', () => {
+  const auth = useAuthStore()
   const list = ref<Account[]>([])
   const loaded = ref(false)
   const im = ref<ImStatus['accounts']>({})
+  watch(() => auth.user?.id, () => {
+    list.value = []
+    loaded.value = false
+    im.value = {}
+  }, { flush: 'sync' })
 
   async function load(force = false) {
     if (loaded.value && !force) return list.value
-    list.value = await listAccounts()
+    const userId = auth.user?.id
+    const accounts = await listAccounts()
+    if (userId !== auth.user?.id) return list.value
+    list.value = accounts
     loaded.value = true
     return list.value
   }
@@ -20,10 +30,12 @@ export const useAccountsStore = defineStore('accounts', () => {
   /** 静默刷新账号状态与消息连接（定时调用，失败不弹提示） */
   async function refreshHealth() {
     try {
+      const userId = auth.user?.id
       const [accs, st] = await Promise.all([
         http.get<Account[]>('/accounts', { silent: true }).then((r) => r.data),
         http.get<ImStatus>('/messages/im-status', { silent: true }).then((r) => r.data),
       ])
+      if (userId !== auth.user?.id) return
       list.value = accs
       loaded.value = true
       im.value = st.accounts || {}

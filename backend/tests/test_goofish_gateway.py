@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 
@@ -6,7 +7,7 @@ import pytest
 import respx
 
 from app.goofish.dto import SearchQuery
-from app.goofish.errors import RiskBlockedError, RiskControlError, SessionExpiredError
+from app.goofish.errors import NetworkError, RateLimitedError, RiskBlockedError, RiskControlError, SessionExpiredError
 from app.goofish.gateway import GoofishGateway
 from app.goofish.guard.guard import AccountState, RiskGuard
 from app.goofish.guard.limiter import MemoryRateLimiter
@@ -152,6 +153,54 @@ async def test_guard_session_expired_blocks_login_actions_only():
         await guard.run("acc:2", Action.CONSIGN, fine)
 
 
+@pytest.mark.parametrize("error", [RateLimitedError("限流"), RiskControlError("拥挤"), SessionExpiredError("过期")])
+async def test_guard_preserves_manual_circuit_after_late_response(error):
+    guard = RiskGuard(jitter=False)
+    entered, finished = asyncio.Event(), asyncio.Event()
+
+    async def delayed():
+        entered.set()
+        await finished.wait()
+        raise error
+
+    task = asyncio.create_task(guard.run("acc:1", Action.ORDER_QUERY, delayed))
+    await entered.wait()
+    await guard.trip("acc:1", "需要验证", "https://h5api.m.goofish.com/punish")
+    finished.set()
+    with pytest.raises(type(error)):
+        await task
+    assert guard.runtime("acc:1").state == AccountState.CIRCUIT_OPEN
+    assert guard.runtime("acc:1").punish_url.endswith("/punish")
+
+
+@pytest.mark.parametrize("action", [Action.ORDER_QUERY, Action.EDIT_ITEM])
+async def test_guard_rechecks_queued_requests_before_execution(action):
+    queued, released = asyncio.Event(), asyncio.Event()
+
+    class PausedLimiter:
+        async def reserve(self, *_args, **_kwargs):
+            queued.set()
+            await released.wait()
+            return 0
+
+    guard = RiskGuard(PausedLimiter(), jitter=False)
+    runtime = guard.runtime("acc:1")
+
+    async def should_not_call():
+        pytest.fail("paused account executed queued work")
+
+    async with runtime.lock:
+        task = asyncio.create_task(guard.run("acc:1", action, should_not_call))
+        await queued.wait()
+        if action == Action.EDIT_ITEM:
+            released.set()
+            await asyncio.sleep(0)
+        await guard.set_state("acc:1", AccountState.DISABLED)
+        released.set()
+    with pytest.raises(RiskBlockedError):
+        await task
+
+
 async def test_guard_rejects_when_queue_too_long(monkeypatch):
     monkeypatch.setenv("GUARD_RATE_MULTIPLIER", "1")
     from app.core.config import get_settings
@@ -171,6 +220,28 @@ async def test_guard_rejects_when_queue_too_long(monkeypatch):
 
 
 # ------------------------------------------------------------------ gateway
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, json=["unexpected"]),
+    httpx.Response(200, json={"object": {"url": "https://img.alicdn.com/image.webp", "pix": "broken"}}),
+    httpx.Response(503, text="upstream unavailable"),
+    httpx.ReadTimeout("timed out"),
+])
+async def test_upload_adapts_webp_and_normalizes_infrastructure_failures(response):
+    async def transport(request):
+        content = await request.aread()
+        assert b'filename="fixture.webp"' in content and b"Content-Type: image/webp" in content
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    gateway = GoofishGateway(DictStore(), RiskGuard(jitter=False), transport=httpx.MockTransport(transport))
+    try:
+        with pytest.raises(NetworkError):
+            await gateway.upload_image(1, b"RIFF1234WEBPmock", "fixture.jpg")
+    finally:
+        await gateway.aclose()
+
+
 @respx.mock
 async def test_gateway_anonymous_search():
     route = mtop_route("mtop.taobao.idlemtopsearch.pc.search").mock(

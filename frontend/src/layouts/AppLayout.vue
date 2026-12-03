@@ -2,10 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
-import { ArrowDown, Expand, Fold } from '@element-plus/icons-vue'
+import { ArrowDown, Expand, Fold, Moon, Sunny } from '@element-plus/icons-vue'
 import SideMenu from './SideMenu.vue'
+import { useAccountsStore } from '@/stores/accounts'
 import { useAuthStore } from '@/stores/auth'
 import { usePrefsStore, usageModeLabels, type UsageMode } from '@/stores/prefs'
+import { useDesktopNotificationsStore } from '@/stores/desktopNotifications'
 import { useRealtimeStore } from '@/stores/realtime'
 import { useMobile } from '@/composables/useMobile'
 import { roleMap } from '@/utils/format'
@@ -13,33 +15,37 @@ import { roleMap } from '@/utils/format'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const accounts = useAccountsStore()
 const prefs = usePrefsStore()
 const realtime = useRealtimeStore()
+const desktop = useDesktopNotificationsStore()
 const isMobile = useMobile()
 
 const collapsed = ref(false)
 const drawerOpen = ref(false)
+const themeAction = computed(() => prefs.theme === 'dark' ? '切换到浅色模式' : '切换到深色模式')
 
 const active = computed(() => route.path)
 
-const breadcrumb = computed(() => {
+const breadcrumb = computed<Array<{ label: string; to?: string }>>(() => {
   const p = route.path
-  if (p === '/dashboard') return [{ label: '工作台' }, { label: '总览' }]
+  if (p === '/dashboard') return [{ label: '总览' }]
+  if (p === '/messages/inbox') return [{ label: '在线消息' }]
   if (p.startsWith('/radar')) {
     const sub = p.includes('smart') ? '智能搜索' : p.includes('search') ? '实时搜货' : '价格监控'
-    return [{ label: '选品雷达' }, { label: sub }]
+    return [{ label: '选品雷达', to: '/radar/smart' }, { label: sub }]
   }
   if (p.startsWith('/goods')) {
     const sub = p.includes('publish') ? '发布商品' : '商品管理'
-    return [{ label: '商品中心' }, { label: sub }]
+    return [{ label: '商品与订单', to: '/goods/items' }, { label: sub }]
   }
-  if (p.startsWith('/orders')) {
-    const sub = p.includes('cards') ? '自动发货' : '订单管理'
-    return [{ label: '订单发货' }, { label: sub }]
-  }
-  if (p.startsWith('/messages')) {
-    const sub = p.includes('inbox') ? '在线消息' : '自动回复'
-    return [{ label: '消息中心' }, { label: sub }]
+  if (p === '/orders/list') return [{ label: '商品与订单', to: '/goods/items' }, { label: '订单管理' }]
+  if (p === '/messages/rules') return [{ label: '自动化', to: '/messages/rules' }, { label: '自动回复' }]
+  if (p === '/orders/cards') return [{ label: '自动化', to: '/orders/cards' }, { label: '自动发货' }]
+  if (p === '/operations-workbench') return [{ label: '运营中心', to: '/operations-workbench' }, { label: '运营工作台' }]
+  if (p === '/operations') return [{ label: '运营中心', to: '/operations-workbench' }, { label: '运营知识库' }]
+  if (p.startsWith('/operations/')) {
+    return [{ label: '运营中心', to: '/operations-workbench' }, { label: '运营知识库', to: '/operations' }, { label: '资料阅读' }]
   }
   if (['/accounts', '/llm', '/notify', '/system'].some((x) => p.startsWith(x))) {
     const nameMap: Record<string, string> = {
@@ -48,7 +54,7 @@ const breadcrumb = computed(() => {
       '/notify': '通知设置',
       '/system': '系统设置',
     }
-    return [{ label: '系统配置' }, { label: nameMap[p] || (route.meta.title as string) || '' }]
+    return [{ label: '系统配置', to: auth.isStaff ? '/system' : '/accounts' }, { label: nameMap[p] || (route.meta.title as string) || '' }]
   }
   return [{ label: (route.meta.title as string) || '页面' }]
 })
@@ -72,11 +78,28 @@ watch(
   { immediate: true },
 )
 
+let unsubscribeDesktop: (() => void) | undefined
+watch(
+  () => auth.isStaff && desktop.preferences.enabled,
+  (enabled) => { if (enabled) void accounts.load().catch(() => undefined) },
+  { immediate: true },
+)
 onMounted(() => {
+  desktop.refresh()
+  window.addEventListener('focus', desktop.refresh)
+  window.addEventListener('storage', desktop.onStorage)
+  unsubscribeDesktop = realtime.subscribe((event) => {
+    void desktop.receive(event, (target) => { void router.push(target) }).catch(() => undefined)
+  })
   realtime.connect()
   auth.refreshMe().catch(() => undefined)
 })
-onBeforeUnmount(() => realtime.disconnect())
+onBeforeUnmount(() => {
+  unsubscribeDesktop?.()
+  window.removeEventListener('focus', desktop.refresh)
+  window.removeEventListener('storage', desktop.onStorage)
+  realtime.disconnect()
+})
 
 async function logout() {
   await ElMessageBox.confirm('确定退出登录？', '提示', { type: 'warning' })
@@ -123,13 +146,21 @@ function onCommand(cmd: string) {
           <nav class="header-breadcrumb" aria-label="位置导航">
             <template v-for="(item, idx) in breadcrumb" :key="idx">
               <span v-if="idx > 0" class="crumb-sep">/</span>
-              <span class="crumb-text" :class="{ 'is-last': idx === breadcrumb.length - 1 }">{{ item.label }}</span>
+              <router-link v-if="item.to && idx < breadcrumb.length - 1" :to="item.to" class="crumb-link">
+                {{ item.label }}
+              </router-link>
+              <span v-else class="crumb-text" :class="{ 'is-last': idx === breadcrumb.length - 1 }">{{ item.label }}</span>
             </template>
           </nav>
         </div>
         <div class="header-right">
           <el-tooltip :content="realtime.connected ? '实时推送已连接' : '实时推送未连接，正在重试'">
             <span class="dot" :class="{ on: realtime.connected }" />
+          </el-tooltip>
+          <el-tooltip :content="themeAction" placement="bottom">
+            <el-button circle class="theme-toggle" :aria-label="themeAction" @click="prefs.toggleTheme()">
+              <el-icon :size="16"><Sunny v-if="prefs.theme === 'dark'" /><Moon v-else /></el-icon>
+            </el-button>
           </el-tooltip>
           <el-dropdown trigger="click" @command="onCommand">
             <span class="user">
@@ -140,15 +171,17 @@ function onCommand(cmd: string) {
             </span>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item
-                  v-for="(label, m) in usageModeLabels"
-                  :key="m"
-                  :command="`mode:${m}`"
-                  :class="{ 'mode-on': prefs.mode === m }"
-                >
-                  {{ prefs.mode === m ? '✓ ' : '' }}{{ label }}
-                </el-dropdown-item>
-                <el-dropdown-item command="password" divided>修改密码</el-dropdown-item>
+                <template v-if="!auth.isStaff">
+                  <el-dropdown-item
+                    v-for="(label, m) in usageModeLabels"
+                    :key="m"
+                    :command="`mode:${m}`"
+                    :class="{ 'mode-on': prefs.mode === m }"
+                  >
+                    {{ prefs.mode === m ? '✓ ' : '' }}{{ label }}
+                  </el-dropdown-item>
+                </template>
+                <el-dropdown-item command="password" :divided="!auth.isStaff">修改密码</el-dropdown-item>
                 <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -172,7 +205,7 @@ function onCommand(cmd: string) {
   height: 100vh;
 }
 .aside {
-  background: #fff;
+  background: var(--xh-card);
   border-right: 1px solid var(--xh-border);
   display: flex;
   flex-direction: column;
@@ -211,7 +244,7 @@ function onCommand(cmd: string) {
 }
 .header {
   height: 54px;
-  background: #fff;
+  background: var(--xh-card);
   border-bottom: 1px solid var(--xh-border);
   display: flex;
   align-items: center;
@@ -232,9 +265,28 @@ function onCommand(cmd: string) {
   font-size: 13px;
   user-select: none;
 }
+.theme-toggle {
+  flex: none;
+  color: var(--xh-text-2);
+  background: var(--xh-card);
+  border-color: var(--xh-border);
+}
+.theme-toggle:hover, .theme-toggle:focus-visible {
+  color: var(--xh-primary);
+  background: var(--xh-primary-soft);
+  border-color: var(--xh-primary-border);
+}
 .crumb-text {
   color: var(--xh-muted);
   transition: color 0.15s ease;
+}
+.crumb-link {
+  color: var(--xh-muted);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+.crumb-link:hover {
+  color: var(--xh-primary);
 }
 .crumb-text.is-last {
   color: var(--xh-text);

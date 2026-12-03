@@ -18,6 +18,7 @@ import {
   retryDeliverySetup,
   type PublishOutcome,
   deleteDraft,
+  getDraft,
   getLocations,
   getPublishMeta,
   importImageUrl,
@@ -103,6 +104,7 @@ const emptyForm = (): FormState => ({
 
 const form = reactive<FormState>(emptyForm())
 const editingId = ref<number | null>(null)
+const candidateDraftId = ref<number | null>(null)
 const aiMeta = ref<AiMeta | null>(null)
 const confirmed = reactive<Record<number, boolean>>({})
 const saving = ref(false)
@@ -520,6 +522,17 @@ onMounted(async () => {
   if (!form.account_id) form.account_id = accounts.list[0]?.id ?? null
 
   const q = route.query
+  if (q.from === 'candidate' && typeof q.draft_id === 'string' && /^[1-9]\d*$/.test(q.draft_id)) {
+    try {
+      const draft = await getDraft(Number(q.draft_id))
+      candidateDraftId.value = draft.id
+      if (canEdit(draft)) openDraft(draft)
+      else ElMessage.info('请在「草稿与发布记录」核对该商品的发布状态')
+    } catch {
+      // API 错误由拦截器提示。
+    }
+    return
+  }
   if (q.from === 'resell') {
     if (typeof q.title === 'string' && q.title.trim()) {
       form.title = q.title.trim().slice(0, 60)
@@ -565,7 +578,19 @@ onBeforeUnmount(() => window.clearInterval(timer))
           </li>
         </ol>
       </div>
-      <div>
+      <div class="toolbar">
+        <el-button v-if="route.query.from === 'candidate'" link type="primary"
+          @click="router.push({ path: '/operations-workbench', query: { account_id: route.query.account_id } })">
+          返回商品跟进
+        </el-button>
+        <el-link
+          :href="router.resolve({ path: '/operations', query: { lesson: 'listing' } }).href"
+          type="primary"
+          target="_blank"
+          rel="noopener"
+        >
+          上架检查清单
+        </el-link>
         <el-button v-if="mode !== 'ai'" :icon="MagicStick" @click="resetAll">新的 AI 发布</el-button>
         <el-button v-if="mode === 'ai'" :icon="EditPen" link type="primary" @click="mode = 'manual'">不用 AI，手动填写</el-button>
       </div>
@@ -731,7 +756,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
 
           <el-form label-width="auto" :label-position="isMobile ? 'top' : 'right'" class="publish-form">
             <el-form-item label="发布账号" required>
-              <el-select v-model="form.account_id" placeholder="选择账号" class="w240">
+              <el-select v-model="form.account_id" placeholder="选择账号" class="w240"
+                :disabled="candidateDraftId != null && editingId === candidateDraftId">
                 <el-option
                   v-for="a in accounts.list"
                   :key="a.id"
@@ -1067,8 +1093,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
   align-items: center;
   justify-content: center;
   font-size: 11px;
-  border: 1px solid #d5d9e0;
-  background: #fff;
+  border: 1px solid var(--xh-border-strong);
+  background: var(--xh-card);
   transition: all 0.2s;
 }
 .stepper li.done .dot {
@@ -1082,14 +1108,14 @@ onBeforeUnmount(() => window.clearInterval(timer))
 }
 .stepper li.active .dot {
   border-color: var(--xh-primary);
-  background: var(--xh-primary);
+  background: var(--el-color-primary);
   color: #fff;
   box-shadow: 0 0 0 3px var(--el-color-primary-light-8);
 }
 
 /* ---------- AI 生成卡片 ---------- */
 .ai-card :deep(.el-card__header) {
-  background: linear-gradient(120deg, #f1faf6 0%, #ffffff 60%);
+  background: linear-gradient(120deg, color-mix(in srgb, var(--xh-primary-soft) 55%, var(--xh-card)), var(--xh-card) 60%);
 }
 .ai-badge {
   width: 26px;
@@ -1110,8 +1136,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
 }
 .chip {
   border: 1px solid var(--xh-border);
-  background: #fff;
-  color: #5c6370;
+  background: var(--xh-card);
+  color: var(--xh-text-2);
   font-size: 12px;
   line-height: 22px;
   padding: 0 10px;
@@ -1143,7 +1169,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   padding: 10px 12px;
   border: 1px solid var(--xh-border);
   border-radius: 10px;
-  background: #fff;
+  background: var(--xh-card);
   cursor: pointer;
   font: inherit;
   line-height: 1.4;
@@ -1162,7 +1188,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   color: var(--xh-text);
 }
 .s-card.on .s-title {
-  color: var(--el-color-primary-dark-2);
+  color: var(--xh-text);
 }
 .s-desc {
   font-size: 12px;
@@ -1176,7 +1202,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   margin: auto -20px -20px;
   padding: 14px 20px;
   border-top: 1px solid var(--xh-border);
-  background: #fafbfc;
+  background: var(--xh-bg);
   border-radius: 0 0 10px 10px;
 }
 .gen-note {
@@ -1215,7 +1241,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   display: flex;
   align-items: center;
   gap: 6px;
-  color: #b0b6c0;
+  color: var(--xh-disabled);
 }
 .g-step.done {
   color: var(--xh-primary);
@@ -1326,7 +1352,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   flex-shrink: 0;
   border-radius: 10px;
   border-color: var(--xh-border);
-  background: #fbfcfe;
+  background: var(--xh-card);
 }
 .guide-card-head {
   display: flex;
@@ -1339,7 +1365,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 .guide-card-title {
   font-size: 13.5px;
   font-weight: 600;
-  color: #1e293b;
+  color: var(--xh-text);
 }
 .guide-items-list {
   display: flex;
@@ -1357,12 +1383,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
 .guide-item-name {
   font-size: 12.5px;
   font-weight: 600;
-  color: #334155;
+  color: var(--xh-text-2);
   margin-bottom: 2px;
 }
 .guide-item-desc {
   font-size: 11.5px;
-  color: #64748b;
+  color: var(--xh-muted);
   line-height: 1.45;
 }
 .draft {
@@ -1375,7 +1401,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   transition: background 0.15s;
 }
 .draft:hover {
-  background: #f7f9fa;
+  background: var(--xh-fill);
 }
 .draft.editing {
   background: var(--el-color-primary-light-9);
@@ -1386,7 +1412,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   height: 64px;
   border-radius: 8px;
   flex-shrink: 0;
-  background: #f2f3f5;
+  background: var(--xh-fill);
   border: 1px solid var(--xh-border);
 }
 .d-main {
@@ -1414,7 +1440,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   margin-right: 2px;
   border-radius: 4px;
   color: #fff;
-  background: var(--xh-primary);
+  background: var(--el-color-primary);
   vertical-align: 1px;
   font-weight: 500;
 }
@@ -1425,7 +1451,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   min-width: 0;
 }
 .pending {
-  color: var(--el-color-warning-dark-2);
+  color: var(--xh-warning-text);
   white-space: nowrap;
 }
 .d-ops {
@@ -1441,7 +1467,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
   margin-left: auto !important;
 }
 .price {
-  color: #f56c6c;
+  color: var(--xh-price);
   font-weight: 600;
   white-space: nowrap;
 }

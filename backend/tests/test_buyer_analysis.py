@@ -237,9 +237,14 @@ def mock_seller(ip: str = "上海"):
             },
         )
     )
+    now = datetime.now(UTC)
+
+    def recent(days_ago: float) -> str:
+        return str(int((now - timedelta(days=days_ago)).timestamp() * 1000))
+
     rates = [
-        {"rate": 1, "feedback": "很靠谱", "gmtCreate": ms(3), "rateTagList": [{"text": "来自买家"}]},
-        {"rate": -1, "feedback": "描述不符", "gmtCreate": ms(400), "rateTagList": [{"text": "来自买家"}]},
+        {"rate": 1, "feedback": "很靠谱", "gmtCreate": recent(3), "rateTagList": [{"text": "来自买家"}]},
+        {"rate": -1, "feedback": "描述不符", "gmtCreate": recent(400), "rateTagList": [{"text": "来自买家"}]},
     ]
     return respx.post(url__regex=r".*trade\.rate\.list.*").mock(
         return_value=httpx.Response(

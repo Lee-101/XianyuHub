@@ -23,6 +23,7 @@ export interface Conversation {
   takeover_until: string | null
   bargain_rounds: number
   in_takeover: boolean
+  needs_reply: boolean
 }
 
 export interface ChatMessage {
@@ -79,16 +80,20 @@ export interface ImStatus {
   accounts: Record<string, { connected: boolean; [k: string]: unknown }>
 }
 
-export const listConversations = (params: { account_id?: number; q?: string; limit?: number; offset?: number }) =>
-  http.get<Conversation[]>('/messages/conversations', { params }).then(toPaged)
+export const listConversations = (
+  params: { account_id?: number; item_id?: string; q?: string; needs_reply?: boolean; limit?: number; offset?: number },
+  silent = false,
+) => http.get<Conversation[]>('/messages/conversations', { params, silent }).then(toPaged)
 export const getUnreadCount = (params?: { account_id?: number }) =>
   http.get<{ total: number }>('/messages/conversations/unread-count', { params }).then((r) => r.data)
-export const listMessages = (convId: number, before_id?: number) =>
+export const getConversation = (convId: number) =>
+  http.get<Conversation>(`/messages/conversations/${convId}`).then((r) => r.data)
+export const listMessages = (convId: number, before_id?: number, silent = false) =>
   http
-    .get<ChatMessage[]>(`/messages/conversations/${convId}/messages`, { params: { before_id } })
+    .get<ChatMessage[]>(`/messages/conversations/${convId}/messages`, { params: { before_id }, silent })
     .then((r) => r.data)
-export const markRead = (convId: number) =>
-  http.post(`/messages/conversations/${convId}/read`, null, { silent: true })
+export const markRead = (convId: number, throughId: number) =>
+  http.post(`/messages/conversations/${convId}/read`, null, { params: { through_id: throughId }, silent: true })
 export const sendMessage = (convId: number, text: string) =>
   http.post<ChatMessage>(`/messages/conversations/${convId}/send`, { text }).then((r) => r.data)
 export const setTakeover = (convId: number, minutes: number) =>

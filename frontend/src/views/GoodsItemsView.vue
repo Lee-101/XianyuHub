@@ -35,11 +35,25 @@ const filter = reactive({
   q: typeof route.query.q === 'string' ? route.query.q : '',
 })
 
+const operationsAccounts = computed(() => accounts.list.filter(({ id }) => auth.hasStoreRole('operations', id)))
+const syncAccountId = computed(() => filter.account_id ?? (operationsAccounts.value.length === 1 ? operationsAccounts.value[0]?.id : undefined))
+
 const selectedAccountExpired = computed(() => {
-  if (!filter.account_id) return false
-  const a = accounts.list.find((x) => x.id === filter.account_id)
+  const id = syncAccountId.value
+  if (!id) return false
+  const a = accounts.list.find((x) => x.id === id)
   return a?.status === 'need_login'
 })
+
+watch(
+  operationsAccounts,
+  (list) => {
+    if (!filter.account_id && !route.query.account_id && list.length === 1) {
+      filter.account_id = list[0].id
+    }
+  },
+  { immediate: true },
+)
 
 watch(
   () => [route.query.status, route.query.account_id],
@@ -65,7 +79,7 @@ async function load() {
 
 onMounted(async () => {
   load()
-  loadDelivery()
+  if (!auth.isStaff) loadDelivery()
   await accounts.load().catch(() => undefined)
 })
 
@@ -189,28 +203,30 @@ function goDeliveryCards(it?: MyItem | null) {
 }
 
 async function sync() {
-  if (!filter.account_id) {
+  const targetId = syncAccountId.value
+  if (!targetId) {
     ElMessage.warning('请先选择要同步的账号')
     return
   }
-  const acc = accounts.list.find((x) => x.id === filter.account_id)
+  const acc = accounts.list.find((x) => x.id === targetId)
   if (acc?.status === 'need_login') {
     ElMessageBox.confirm(
       `账号「${acc.remark || acc.nickname || acc.unb}」登录态已失效，无法同步商品。是否前往重新登录？`,
       '登录已失效',
       { confirmButtonText: '去重新登录', cancelButtonText: '取消', type: 'warning' },
     ).then(() => {
-      router.push({ path: '/accounts', query: { relogin: String(filter.account_id) } })
+      router.push({ path: '/accounts', query: { relogin: String(targetId) } })
     }).catch(() => {})
     return
   }
   syncing.value = true
   try {
-    const r = await syncItems(filter.account_id)
-    const summary = Object.entries(r)
+    const { partial, ...counts } = await syncItems(targetId)
+    const summary = Object.entries(counts)
       .map(([k, v]) => `${{ total: '共', created: '新增', updated: '更新', removed: '移除', stats: '补全数据' }[k] || k} ${v}`)
       .join('，')
-    ElMessage.success(`同步完成：${summary || '无变化'}`)
+    if (partial) ElMessage.warning(`仅同步了部分商品，未确认的商品保留原状态。已同步 ${counts.total} 件。`)
+    else ElMessage.success(`同步完成：${summary || '无变化'}`)
     await load()
   } catch {
     /* 拦截器已提示 */
@@ -386,7 +402,7 @@ function listingHint(row: MyItem): { label: string; type: 'warning' | 'success';
         <h2>商品管理</h2>
       </div>
       <div class="toolbar">
-        <el-button type="primary" :icon="Plus" @click="router.push('/goods/publish')">发布新商品</el-button>
+        <el-button v-if="!auth.isStaff" type="primary" :icon="Plus" @click="router.push('/goods/publish')">发布新商品</el-button>
         <el-button :icon="Refresh" :loading="loading" round @click="load">刷新</el-button>
       </div>
     </div>
@@ -394,12 +410,12 @@ function listingHint(row: MyItem): { label: string; type: 'warning' | 'success';
     <el-card shadow="never" class="filters">
       <div class="toolbar">
         <el-select v-model="filter.account_id" clearable placeholder="全部闲鱼账号" class="w180" @change="load">
-          <el-option v-for="a in accounts.list" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
+          <el-option v-for="a in operationsAccounts" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
         </el-select>
-        <el-button type="primary" plain :icon="Refresh" :loading="syncing" :disabled="!filter.account_id" @click="sync">
+        <el-button v-if="!auth.isStaff" type="primary" plain :icon="Refresh" :loading="syncing" :disabled="!syncAccountId" @click="sync">
           同步在售宝贝
         </el-button>
-        <el-button :icon="MagicStick" :loading="polishingAll" @click="handlePolishAll">
+        <el-button v-if="!auth.isStaff" :icon="MagicStick" :loading="polishingAll" @click="handlePolishAll">
           一键擦亮在售
         </el-button>
         <el-select v-model="filter.status" clearable placeholder="全部商品状态" class="w140" @change="load">
@@ -410,7 +426,7 @@ function listingHint(row: MyItem): { label: string; type: 'warning' | 'success';
     </el-card>
 
     <el-alert
-      v-if="selectedAccountExpired"
+      v-if="!auth.isStaff && selectedAccountExpired"
       type="warning"
       show-icon
       :closable="false"
@@ -439,10 +455,10 @@ function listingHint(row: MyItem): { label: string; type: 'warning' | 'success';
             <div class="goods-empty-box">
               <el-empty description="暂无商品，选择账号后点击「同步在售宝贝」或新建发布">
                 <div class="empty-btn-group">
-                  <el-button v-if="filter.account_id" type="primary" :icon="Refresh" :loading="syncing" @click="sync">
+                  <el-button v-if="!auth.isStaff && filter.account_id" type="primary" :icon="Refresh" :loading="syncing" @click="sync">
                     同步账号商品
                   </el-button>
-                  <el-button :icon="Plus" @click="router.push('/goods/publish')">发布新商品</el-button>
+                  <el-button v-if="!auth.isStaff" :icon="Plus" @click="router.push('/goods/publish')">发布新商品</el-button>
                 </div>
               </el-empty>
             </div>
@@ -503,7 +519,7 @@ function listingHint(row: MyItem): { label: string; type: 'warning' | 'success';
               <span v-else class="muted small">-</span>
             </template>
           </el-table-column>
-          <el-table-column label="自动发货" min-width="130">
+          <el-table-column v-if="!auth.isStaff" label="自动发货" min-width="130">
             <template #default="{ row }">
               <template v-if="deliveryOf(row as MyItem)">
                 <el-tooltip v-if="deliveryOf(row as MyItem)!.names.length" content="点击修改发货内容" placement="top">
@@ -523,7 +539,7 @@ function listingHint(row: MyItem): { label: string; type: 'warning' | 'success';
               <div class="muted small">擦亮 {{ fmtRelative(row.last_polished_at) || '-' }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="操作" :width="isMobile ? 110 : 166" :fixed="isMobile ? undefined : 'right'">
+          <el-table-column v-if="!auth.isStaff" label="操作" :width="isMobile ? 110 : 166" :fixed="isMobile ? undefined : 'right'">
             <template #default="{ row }">
               <div class="compact-ops">
                 <el-button size="small" type="primary" plain @click="openEdit(row as MyItem)">策略</el-button>

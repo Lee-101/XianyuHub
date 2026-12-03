@@ -19,6 +19,7 @@ import { errorMessage } from '@/api/http'
 import JsonBlock from '@/components/JsonBlock.vue'
 import ListPager from '@/components/ListPager.vue'
 import SelfCheckPanel from '@/components/SelfCheckPanel.vue'
+import StaffStoreGrants from '@/components/StaffStoreGrants.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useAccountsStore } from '@/stores/accounts'
 import { useMobile } from '@/composables/useMobile'
@@ -29,6 +30,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const accounts = useAccountsStore()
 const isMobile = useMobile()
+const storeGrantsFor = ref<UserOut | null>(null)
 
 const tab = ref(typeof route.query.tab === 'string' ? route.query.tab : auth.isAdmin ? 'users' : 'password')
 watch(
@@ -63,12 +65,12 @@ const uEdit = reactive({
   id: null as number | null,
   username: '',
   password: '',
-  role: 'member' as Role,
+  role: 'staff' as Role,
   is_active: true,
 })
 
 function openUserCreate() {
-  Object.assign(uEdit, { open: true, id: null, username: '', password: '', role: 'member', is_active: true })
+  Object.assign(uEdit, { open: true, id: null, username: '', password: '', role: 'staff', is_active: true })
 }
 function openUserEdit(u: UserOut) {
   Object.assign(uEdit, { open: true, id: u.id, username: u.username, password: '', role: u.role, is_active: u.is_active })
@@ -270,9 +272,10 @@ onMounted(() => {
               <el-table-column label="最近登录" width="160">
                 <template #default="{ row }">{{ fmtTime(row.last_login_at) }}</template>
               </el-table-column>
-              <el-table-column label="操作" width="120">
+              <el-table-column label="操作" min-width="190">
                 <template #default="{ row }">
                   <el-button size="small" link type="primary" @click="openUserEdit(row as UserOut)">编辑</el-button>
+                  <el-button v-if="row.role === 'staff'" size="small" link type="primary" @click="storeGrantsFor = row as UserOut">店铺权限</el-button>
                   <el-button
                     v-if="row.id !== auth.user?.id"
                     size="small"
@@ -379,6 +382,7 @@ onMounted(() => {
             <el-radio-button value="admin">管理员</el-radio-button>
             <el-radio-button value="operator">运营</el-radio-button>
             <el-radio-button value="member">成员</el-radio-button>
+            <el-radio-button value="staff">店铺成员</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="uEdit.id" label="启用">
@@ -390,6 +394,7 @@ onMounted(() => {
         <el-button type="primary" :loading="uEdit.saving" @click="saveUser">保存</el-button>
       </template>
     </el-dialog>
+    <StaffStoreGrants v-if="auth.isAdmin" v-model="storeGrantsFor" />
   </div>
 </template>
 

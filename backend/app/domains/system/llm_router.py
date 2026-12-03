@@ -15,10 +15,12 @@ from app.core.crypto import get_vault
 from app.core.deps import AdminUser, CurrentUser, SessionDep
 from app.domains.system import llm as llm_service
 from app.domains.system.audit import record_audit
+from app.domains.system.llm_usage import router as usage_router
 from app.domains.system.models import LlmProvider
 from app.intelligence.llm import LlmConfig, LLMError, get_config, get_llm
 
 router = APIRouter(prefix="/llm", tags=["llm"])
+router.include_router(usage_router)
 
 KINDS = ("anthropic", "openai_compatible")
 

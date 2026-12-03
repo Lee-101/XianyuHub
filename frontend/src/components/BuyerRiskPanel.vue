@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 卖家视角的买家分析：该不该卖给他、要防什么（到手刀 / 仅退款 / 调包 / 站外交易…）
-import { computed, onMounted, reactive } from 'vue'
+import { computed, onBeforeUnmount, reactive, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, EditPen, MagicStick, Refresh } from '@element-plus/icons-vue'
 import { addBlacklist, buyerRiskAnalysis, buyerRiskInsight, type BuyerAnalysis, type BuyerInsight } from '@/api/order'
@@ -11,9 +11,10 @@ const emit = defineEmits<{ (e: 'use-reply', text: string): void }>()
 
 type TagType = 'success' | 'warning' | 'danger' | 'info' | 'primary'
 
-const state = reactive({ loading: false, error: '', data: null as BuyerAnalysis | null })
+const state = reactive({ loading: false, blocking: false, error: '', data: null as BuyerAnalysis | null })
 const ai = reactive({ loading: false, error: '', data: null as BuyerInsight | null })
 const target = () => ({ conv_id: props.convId ?? undefined, order_pk: props.orderPk ?? undefined })
+let generation = 0
 
 function errText(e: unknown, fallback: string) {
   const err = e as { response?: { data?: { detail?: string } }; message?: string }
@@ -21,34 +22,42 @@ function errText(e: unknown, fallback: string) {
 }
 
 async function load(refresh = false) {
+  if (state.loading || ai.loading) return
+  const current = generation
   state.loading = true
   state.error = ''
   try {
-    state.data = await buyerRiskAnalysis({ ...target(), refresh })
+    const data = await buyerRiskAnalysis({ ...target(), refresh })
+    if (current === generation) state.data = data
   } catch (e) {
-    state.error = errText(e, '买家分析失败')
+    if (current === generation) state.error = errText(e, '买家分析失败')
   } finally {
-    state.loading = false
+    if (current === generation) state.loading = false
   }
 }
 
 async function loadAi() {
+  if (state.loading || ai.loading || state.blocking) return
+  const current = generation
   ai.loading = true
   ai.error = ''
   try {
     const res = await buyerRiskInsight(target())
+    if (current !== generation) return
     ai.data = res.ai
     state.data = res.analysis
   } catch (e) {
-    ai.error = errText(e, 'AI 研判失败')
+    if (current === generation) ai.error = errText(e, 'AI 研判失败')
   } finally {
-    ai.loading = false
+    if (current === generation) ai.loading = false
   }
 }
 
 async function block() {
   const d = state.data
-  if (!d) return
+  if (!d || state.loading || ai.loading || state.blocking) return
+  const current = generation
+  state.blocking = true
   const defaultReason = d.risks[0]?.slice(0, 60) || '买家风险'
   try {
     const { value } = await ElMessageBox.prompt('拉黑后该买家的订单不会自动发货，需要人工处理。', `拉黑 ${d.nick || d.buyer_id}`, {
@@ -57,15 +66,27 @@ async function block() {
       confirmButtonText: '拉黑',
       cancelButtonText: '取消',
     })
+    if (current !== generation || state.data?.buyer_id !== d.buyer_id) return
     await addBlacklist(d.buyer_id, (value || defaultReason).slice(0, 200))
-    ElMessage.success('已加入黑名单')
-    await load()
+    if (current === generation) {
+      ElMessage.success('已加入黑名单')
+      await load()
+    }
   } catch {
     /* 取消或拦截器已提示 */
+  } finally {
+    if (current === generation) state.blocking = false
   }
 }
 
-onMounted(() => load())
+watch([() => props.convId, () => props.orderPk], ([convId, orderPk]) => {
+  generation++
+  Object.assign(state, { loading: false, blocking: false, error: '', data: null })
+  Object.assign(ai, { loading: false, error: '', data: null })
+  if (convId || orderPk) void load()
+}, { immediate: true, flush: 'sync' })
+
+onBeforeUnmount(() => { generation++ })
 
 const verdictMap: Record<BuyerAnalysis['verdict'], { label: string; type: TagType; color: string }> = {
   sell: { label: '可以卖', type: 'success', color: '#1e9e6a' },
@@ -101,7 +122,7 @@ const scoreColor = computed(() => (state.data ? verdictMap[state.data.verdict].c
           </div>
           <div class="muted small">
             被卖家评价 {{ state.data.as_buyer }} 次 · 本店订单 {{ state.data.history.orders }} 笔
-            <el-button link size="small" :icon="Refresh" class="ml" title="忽略 24 小时缓存，重新读取买家主页" @click="load(true)">
+            <el-button link size="small" :icon="Refresh" class="ml" :disabled="state.blocking || ai.loading" title="忽略 24 小时缓存，重新读取买家主页" @click="load(true)">
               {{ fmtRelative(state.data.analyzed_at) }}分析
             </el-button>
           </div>
@@ -109,8 +130,8 @@ const scoreColor = computed(() => (state.data ? verdictMap[state.data.verdict].c
       </div>
 
       <div class="actions">
-        <el-button type="primary" :icon="MagicStick" :loading="ai.loading" @click="loadAi">AI 研判</el-button>
-        <el-button v-if="!state.data.history.blacklisted" type="danger" plain @click="block">拉黑该买家</el-button>
+        <el-button type="primary" :icon="MagicStick" :loading="ai.loading" :disabled="state.blocking" @click="loadAi">AI 研判</el-button>
+        <el-button v-if="!state.data.history.blacklisted" type="danger" plain :loading="state.blocking" :disabled="ai.loading" @click="block">拉黑该买家</el-button>
       </div>
 
       <!-- AI 研判 -->
@@ -255,15 +276,15 @@ const scoreColor = computed(() => (state.data ? verdictMap[state.data.verdict].c
   display: flex;
   align-items: center;
   font-weight: 600;
-  color: #303133;
+  color: var(--xh-text, #303133);
   margin-bottom: 6px;
 }
 .pros {
-  background: #f0f9f4;
+  background: var(--xh-primary-soft, #f0f9f4);
   border-color: transparent;
 }
 .cons {
-  background: #fef3f2;
+  background: color-mix(in srgb, var(--xh-danger, #e5484d) 10%, var(--xh-card, #ffffff));
   border-color: transparent;
 }
 .ai {
@@ -301,8 +322,8 @@ const scoreColor = computed(() => (state.data ? verdictMap[state.data.verdict].c
   padding: 4px 0;
 }
 .quote {
-  color: #606266;
-  background: #f7f8fa;
+  color: var(--xh-text-2, #606266);
+  background: var(--xh-bg, #f7f8fa);
   border-radius: 4px;
   padding: 1px 6px;
 }
@@ -316,7 +337,7 @@ const scoreColor = computed(() => (state.data ? verdictMap[state.data.verdict].c
   align-items: flex-start;
   gap: 6px;
   padding: 6px 0;
-  border-bottom: 1px dashed #ebeef5;
+  border-bottom: 1px dashed var(--xh-border, #ebeef5);
 }
 .review:last-child {
   border-bottom: none;
@@ -330,7 +351,7 @@ const scoreColor = computed(() => (state.data ? verdictMap[state.data.verdict].c
   gap: 8px;
 }
 .metric {
-  background: #f7f8fa;
+  background: var(--xh-bg, #f7f8fa);
   border-radius: 6px;
   padding: 6px 8px;
 }

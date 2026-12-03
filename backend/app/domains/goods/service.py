@@ -15,20 +15,29 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import get_settings
 from app.core.db import session_factory
 from app.core.events import Topics, bus
-from app.core.uploads import sniff_image
+from app.core.uploads import IMAGE_EXTENSIONS, UPLOAD_ID_RE, sniff_image
 from app.domains.account.models import XyAccount
 from app.domains.goods.models import DraftStatus, ItemStatus, MyItem, PublishDraftRecord
 from app.domains.order.models import CardBinding, CardPool
 from app.domains.system.audit import record_audit
 from app.goofish.dto import SearchQuery
-from app.goofish.errors import GoofishError, NetworkError, RiskBlockedError, RiskControlError
+from app.goofish.errors import (
+    GoofishError,
+    ImageUploadRejectedError,
+    NetworkError,
+    PolishLimitError,
+    PublishOutcomeUnknownError,
+    RateLimitedError,
+    RiskBlockedError,
+    RiskControlError,
+    SessionExpiredError,
+)
 from app.goofish.gateway import MULTI_INVENTORY_HINT
 from app.goofish.publish import PublishDraft, ShippingMode
 from app.intelligence.llm import ImageInput, LLMGateway, Tier
 from app.intelligence.pricing import PriceSuggestion, market_stats, suggest_price
 from app.runtime import get_runtime
 
-ALLOWED_IMAGE_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
@@ -43,7 +52,7 @@ def save_upload(content: bytes, content_type: str = "") -> str:
     """content_type 仅作参考：真实格式按文件头判断，伪装成图片的 HTML / SVG 等一律拒绝。"""
     if len(content) > MAX_IMAGE_BYTES:
         raise ValueError("图片不能超过 10MB")
-    ext = ALLOWED_IMAGE_TYPES.get(sniff_image(content) or "")
+    ext = IMAGE_EXTENSIONS.get(sniff_image(content) or "")
     if ext is None:
         raise ValueError("只支持 JPG / PNG / WEBP 图片")
     image_id = uuid.uuid4().hex + ext
@@ -52,15 +61,18 @@ def save_upload(content: bytes, content_type: str = "") -> str:
 
 
 def load_upload(image_id: str) -> tuple[bytes, str]:
-    if "/" in image_id or ".." in image_id:
+    if not UPLOAD_ID_RE.fullmatch(image_id):
         raise FileNotFoundError(image_id)
-    path = uploads_dir() / image_id
-    media = {v: k for k, v in ALLOWED_IMAGE_TYPES.items()}.get(path.suffix, "image/jpeg")
+    root = uploads_dir().resolve()
+    path = (root / image_id).resolve()
+    if not path.is_relative_to(root):
+        raise FileNotFoundError(image_id)
+    media = {v: k for k, v in IMAGE_EXTENSIONS.items()}.get(path.suffix, "image/jpeg")
     return path.read_bytes(), media
 
 
 # ---------------------------------------------------------------- 同步
-async def sync_items(account_id: int, max_pages: int = 10) -> dict[str, int]:
+async def sync_items(account_id: int, max_pages: int = 10) -> dict[str, int | bool]:
     gateway = get_runtime().gateway
     async with session_factory()() as s:
         acc = await s.get(XyAccount, account_id)
@@ -68,11 +80,13 @@ async def sync_items(account_id: int, max_pages: int = 10) -> dict[str, int]:
             raise ValueError("账号不存在")
         unb = acc.unb
     rows: list[dict] = []
+    more = True
     for page in range(1, max_pages + 1):
         items, more = await gateway.list_my_items(account_id, unb, page)
         rows.extend(items)
         if not more:
             break
+    complete = not more
     created = updated = 0
     now = datetime.now(UTC)
     status_map = {"在售": ItemStatus.ON_SALE, "已售": ItemStatus.SOLD}
@@ -82,7 +96,8 @@ async def sync_items(account_id: int, max_pages: int = 10) -> dict[str, int]:
         }
         seen = set()
         for row in rows:
-            if not row["item_id"]:
+            if not row["item_id"] or row["item_id"] in seen:
+                complete = False
                 continue
             seen.add(row["item_id"])
             item = existing.get(row["item_id"])
@@ -97,12 +112,16 @@ async def sync_items(account_id: int, max_pages: int = 10) -> dict[str, int]:
             item.image_url = row["image_url"] or item.image_url
             item.status = status_map.get(row["status"], ItemStatus.ON_SALE)
             item.synced_at = now
-        for item_id, item in existing.items():
-            if item_id not in seen and item.status == ItemStatus.ON_SALE:
-                item.status = ItemStatus.OFFLINE
+        if complete:
+            for item_id, item in existing.items():
+                if item_id not in seen and item.status == ItemStatus.ON_SALE:
+                    item.status = ItemStatus.OFFLINE
         await s.commit()
     stats = await refresh_listing_stats(account_id)
-    return {"total": len(rows), "created": created, "updated": updated, "stats": stats}
+    result: dict[str, int | bool] = {"total": len(seen), "created": created, "updated": updated, "stats": stats}
+    if not complete:
+        result["partial"] = True
+    return result
 
 
 STATS_PER_SYNC = 10  # 每次同步最多补全的商品数：详情接口受风控限速，分多次同步逐步补全
@@ -127,8 +146,8 @@ async def refresh_listing_stats(account_id: int, limit: int = STATS_PER_SYNC) ->
     for item_id in targets:
         try:
             detail = await gateway.get_item_detail(item_id, account_id)
-        except (RiskBlockedError, RiskControlError):
-            logger.warning("补全商品数据时触发风控，本次停止 account={}", account_id)
+        except (RiskBlockedError, RiskControlError, RateLimitedError, SessionExpiredError) as e:
+            logger.warning("补全商品数据停止 account={} reason={}", account_id, type(e).__name__)
             break
         except GoofishError as e:
             logger.info("补全商品数据失败 item={}：{}", item_id, e)
@@ -141,9 +160,12 @@ async def refresh_listing_stats(account_id: int, limit: int = STATS_PER_SYNC) ->
                 continue
             d = detail.item
             item.want_cnt = d.want_cnt if d.want_cnt is not None else item.want_cnt
-            item.browse_cnt = d.browse_cnt if d.browse_cnt is not None else item.browse_cnt
+            if d.browse_cnt is not None:
+                item.browse_cnt = d.browse_cnt
             item.publish_time = d.publish_time or item.publish_time
-            item.stats_at = datetime.now(UTC)
+            # 只有本次确实拿到了浏览量，或历史上尚无浏览量时才推进 stats_at，避免拿旧浏览量冒充 24h 内新鲜数据
+            if d.browse_cnt is not None or item.browse_cnt is None:
+                item.stats_at = datetime.now(UTC)
             await s.commit()
         done += 1
     return done
@@ -297,7 +319,8 @@ async def publish_draft(draft_id: int, user_id: int | None = None) -> str:
             acc = await s.get(XyAccount, snapshot["account_id"])
             location = (acc.settings or {}).get("publish_location") if acc else None
     account_id = snapshot["account_id"]
-    request_sent = False
+    publish_started = False
+    failure_detail: dict[str, str | int] = {"stage": "preflight"}
     try:
         if snapshot["quantity"] > 1:
             # 先确认账号能否发多库存，免得上传完图片才被闲鱼拒绝
@@ -305,9 +328,20 @@ async def publish_draft(draft_id: int, user_id: int | None = None) -> str:
             if not cap["support_inventory"]:
                 raise ValueError(MULTI_INVENTORY_HINT)
         uploaded = []
-        for image_id in snapshot["image_ids"]:
-            data, _ = load_upload(image_id)
-            uploaded.append(await gateway.upload_image(account_id, data, image_id))
+        for index, image_id in enumerate(snapshot["image_ids"], 1):
+            failure_detail = {"stage": "upload_image", "image_index": index, "image_count": len(snapshot["image_ids"])}
+            try:
+                data, _ = load_upload(image_id)
+                uploaded.append(await gateway.upload_image(account_id, data, image_id))
+            except FileNotFoundError as e:
+                raise ValueError(f"第 {index} 张图片已找不到，请重新上传") from e
+            except ImageUploadRejectedError as e:
+                raise ImageUploadRejectedError(f"第 {index} 张图片：{e}", code=e.code) from e
+            except NetworkError as e:
+                raise NetworkError(f"第 {index} 张图片：{e}") from e
+            except ValueError as e:
+                raise ValueError(f"第 {index} 张图片：{e}") from e
+        failure_detail = {"stage": "publish"}
         payload = PublishDraft(
             title=snapshot["title"],
             desc=snapshot["desc"],
@@ -319,12 +353,17 @@ async def publish_draft(draft_id: int, user_id: int | None = None) -> str:
             post_fee=snapshot["post_fee"],
             self_pickup=snapshot["self_pickup"],
         )
-        request_sent = True
+        publish_started = True
         item_id = await gateway.publish_item(account_id, payload, location)
     except Exception as e:
         # 发布请求已发出却没拿到结果（网络中断、超时等）：闲鱼那边可能已经上架，提示先核对，别直接重试
-        uncertain = request_sent and (isinstance(e, NetworkError) or not isinstance(e, GoofishError | ValueError))
+        uncertain = isinstance(e, PublishOutcomeUnknownError) or (
+            publish_started and not isinstance(e, GoofishError | ValueError)
+        )
         error = (f"{UNCERTAIN_PUBLISH_HINT}（{e or type(e).__name__}）" if uncertain else str(e))[:500]
+        failure_detail["error_type"] = type(e).__name__
+        if isinstance(e, ImageUploadRejectedError) and e.code:
+            failure_detail["upstream_code"] = e.code
         async with session_factory()() as s:
             d = await s.get(PublishDraftRecord, draft_id)
             if d:
@@ -337,6 +376,7 @@ async def publish_draft(draft_id: int, user_id: int | None = None) -> str:
             target_type="draft",
             target_id=draft_id,
             success=False,
+            detail=failure_detail,
             error=str(e)[:500],
         )
         raise
@@ -473,7 +513,20 @@ async def publish_due_drafts() -> None:
 
 # ---------------------------------------------------------------- 擦亮
 async def polish_item(item: MyItem, user_id: int | None = None) -> None:
-    await get_runtime().gateway.polish_item(item.account_id, item.item_id)
+    try:
+        await get_runtime().gateway.polish_item(item.account_id, item.item_id)
+    except GoofishError as e:
+        await record_audit(
+            "goods.polish",
+            user_id=user_id,
+            actor_type="human" if user_id else "rule",
+            account_id=item.account_id,
+            target_type="item",
+            target_id=item.item_id,
+            success=False,
+            error="daily_limit" if isinstance(e, PolishLimitError) else type(e).__name__,
+        )
+        raise
     async with session_factory()() as s:
         row = await s.get(MyItem, item.id)
         if row:

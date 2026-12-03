@@ -22,6 +22,11 @@ class OrderStatus(StrEnum):
 
 
 STATUS_TEXT_MAP = {
+    "退款中": OrderStatus.REFUNDING,
+    "退款成功": OrderStatus.REFUNDED,
+    "已退款": OrderStatus.REFUNDED,
+    "退款关闭": OrderStatus.CLOSED,
+    "交易关闭": OrderStatus.CLOSED,
     "待付款": OrderStatus.PENDING_PAY,
     "等待买家付款": OrderStatus.PENDING_PAY,
     "待发货": OrderStatus.PAID,
@@ -29,11 +34,6 @@ STATUS_TEXT_MAP = {
     "已发货": OrderStatus.SHIPPED,
     "等待买家收货": OrderStatus.SHIPPED,
     "交易成功": OrderStatus.COMPLETED,
-    "交易关闭": OrderStatus.CLOSED,
-    "退款关闭": OrderStatus.CLOSED,
-    "退款中": OrderStatus.REFUNDING,
-    "退款成功": OrderStatus.REFUNDED,
-    "已退款": OrderStatus.REFUNDED,
     # 宽泛的放最后：先让退款 / 关闭等状态匹配（如实测详情文案「买家已付款，请尽快发货」）
     "已付款": OrderStatus.PAID,
     "请尽快发货": OrderStatus.PAID,
@@ -89,7 +89,7 @@ def parse_sold_list(data: dict[str, Any]) -> tuple[list[RemoteOrder], bool]:
         buyer = row.get("buyerInfoVO") or {}
         price = row.get("priceVO") or {}
         status_text = str(common.get("orderStatus") or "")
-        status = OrderStatus.REFUNDING if str(common.get("inRefund")) == "true" else map_status(status_text)
+        status = OrderStatus.REFUNDING if str(common.get("inRefund")).strip().lower() == "true" else map_status(status_text)
         btns = dig(row, "rightVO", "btnList", default=[]) or []
         out.append(
             RemoteOrder(

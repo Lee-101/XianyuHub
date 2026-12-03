@@ -12,7 +12,8 @@ from app.core.deps import AdminUser, CookieSyncUser, CurrentUser, SessionDep
 from app.core.events import Topics, bus
 from app.core.security import COOKIE_SYNC_SCOPE, create_access_token
 from app.domains.account import service
-from app.domains.account.models import AccountGrant, AccountSettings, RiskEvent, XyAccount
+from app.domains.account.access import staff_route
+from app.domains.account.models import AccountGrant, AccountSettings, RiskEvent, StoreRole, XyAccount
 from app.domains.account.store import DbSessionStore
 from app.domains.message.models import ReplyRule
 from app.domains.order.models import CardBinding
@@ -94,6 +95,7 @@ class AccountUpdate(BaseModel):
 
 class GrantIn(BaseModel):
     user_id: int
+    store_role: StoreRole | None = None
 
 
 class RiskEventOut(BaseModel):
@@ -108,12 +110,17 @@ class RiskEventOut(BaseModel):
 
 
 @router.get("", response_model=list[AccountOut])
+@staff_route("identity")
 async def list_accounts(user: CurrentUser, session: SessionDep) -> list[AccountOut]:
-    ids = await service.accessible_account_ids(session, user)
+    ids = await service.accessible_account_ids(session, user, "identity")
     stmt = select(XyAccount).order_by(XyAccount.id)
     if ids is not None:
         stmt = stmt.where(XyAccount.id.in_(ids))
-    return [to_out(a) for a in (await session.execute(stmt)).scalars()]
+    out = [to_out(a) for a in (await session.execute(stmt)).scalars()]
+    if user.role == Role.STAFF:
+        return [account.model_copy(update={"settings": AccountSettings(), "has_proxy": False,
+                                           "last_error": None, "punish_url": None}) for account in out]
+    return out
 
 
 @router.post("/import", response_model=AccountOut, status_code=201)
@@ -280,26 +287,38 @@ async def list_grants(account_id: int, _: AdminUser, session: SessionDep) -> lis
         .where(AccountGrant.account_id == account_id)
         .order_by(AccountGrant.id)
     )
-    return [{"user_id": u.id, "username": u.username, "role": u.role} for _g, u in rows]
+    return [
+        {"user_id": u.id, "username": u.username, "role": u.role, **({"store_role": g.store_role} if g.store_role else {})}
+        for g, u in rows
+    ]
 
 
 @router.post("/{account_id}/grants", status_code=201)
-async def grant(account_id: int, body: GrantIn, _: AdminUser, session: SessionDep) -> dict[str, int]:
+async def grant(account_id: int, body: GrantIn, admin: AdminUser, session: SessionDep) -> dict[str, Any]:
     if await session.get(XyAccount, account_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "账号不存在")
+    staff = await session.get(User, body.user_id)
+    if staff is None:
+        raise HTTPException(404, "用户不存在")
+    if (staff.role == Role.STAFF) != (body.store_role is not None):
+        raise HTTPException(400, "店铺成员需要指定客服或运营岗位")
     exists = (
         await session.execute(
             select(AccountGrant).where(AccountGrant.user_id == body.user_id, AccountGrant.account_id == account_id)
         )
     ).scalar_one_or_none()
     if exists is None:
-        session.add(AccountGrant(user_id=body.user_id, account_id=account_id))
-        await session.commit()
-    return {"user_id": body.user_id, "account_id": account_id}
+        session.add(AccountGrant(user_id=body.user_id, account_id=account_id, store_role=body.store_role))
+    else:
+        exists.store_role = body.store_role
+    await session.commit()
+    await record_audit("account.grant", user_id=admin.id, actor_type="human", account_id=account_id,
+                       target_type="user", target_id=str(body.user_id), detail={"store_role": body.store_role})
+    return {"user_id": body.user_id, "account_id": account_id, **({"store_role": body.store_role} if body.store_role else {})}
 
 
 @router.delete("/{account_id}/grants/{user_id}", status_code=204)
-async def revoke(account_id: int, user_id: int, _: AdminUser, session: SessionDep) -> None:
+async def revoke(account_id: int, user_id: int, admin: AdminUser, session: SessionDep) -> None:
     row = (
         await session.execute(
             select(AccountGrant).where(AccountGrant.user_id == user_id, AccountGrant.account_id == account_id)
@@ -308,3 +327,5 @@ async def revoke(account_id: int, user_id: int, _: AdminUser, session: SessionDe
     if row:
         await session.delete(row)
         await session.commit()
+        await record_audit("account.revoke", user_id=admin.id, actor_type="human", account_id=account_id,
+                           target_type="user", target_id=str(user_id))

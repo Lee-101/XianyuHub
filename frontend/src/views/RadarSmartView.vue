@@ -15,6 +15,7 @@ import {
   Edit,
   InfoFilled,
   MoreFilled,
+  Plus,
   Refresh,
   Search,
   TopRight,
@@ -43,7 +44,11 @@ import {
   type TaskOut,
   type UserMark,
 } from '@/api/buyer'
+import { createCandidate } from '@/api/operations'
 import { errorMessage, notifyError } from '@/api/http'
+import { useAccountsStore } from '@/stores/accounts'
+import { useAuthStore } from '@/stores/auth'
+import { usePrefsStore } from '@/stores/prefs'
 import { buildQuickSearch } from '@/utils/quickSearch'
 import EChart from '@/components/EChart.vue'
 import ItemCard, { type CardItem, type CardMenuItem } from '@/components/ItemCard.vue'
@@ -59,6 +64,11 @@ useKeepScroll()
 
 const route = useRoute()
 const router = useRouter()
+const accounts = useAccountsStore()
+const auth = useAuthStore()
+const prefs = usePrefsStore()
+const canAddCandidate = computed(() => prefs.showSeller && auth.canOperate)
+const addingCandidateId = ref('')
 
 // ================================================================ 搜索任务（左栏）
 const tasks = ref<TaskOut[]>([])
@@ -581,10 +591,36 @@ function watchPrice(r: ResultOut) {
   router.push({ path: '/radar/watch', query: { add: r.item_id, title: r.item.title, price: r.item.price ?? undefined } })
 }
 
+async function addToCandidate(r: ResultOut) {
+  if (addingCandidateId.value) return
+  addingCandidateId.value = r.item_id
+  const taskAccountId = tasks.value.find((t) => t.id === r.task_id)?.account_id ?? null
+  const accountId = taskAccountId ?? (accounts.list.length === 1 ? accounts.list[0].id : null)
+  try {
+    await createCandidate({
+      account_id: accountId,
+      title: (r.item.title || `雷达样本 ${r.item_id}`).slice(0, 120),
+      stage: 'candidate',
+      supplier: '',
+      price_cents: r.item.price != null ? Math.round(r.item.price * 100) : null,
+      cost_cents: null,
+      shipping_cents: null,
+      extras_cents: null,
+      next_step: `来自智能搜索（参考商品 #${r.item_id}），待核验货源与成本`,
+    })
+    ElMessage.success('已加入选品候选，可在「运营中心 → 运营工作台」查看')
+  } catch (e) {
+    notifyError(e, '加入选品候选失败')
+  } finally {
+    addingCandidateId.value = ''
+  }
+}
+
 // ================================================================ 生命周期（配合 KeepAlive）
 let lastQueryTaskId: number | undefined = filters.task_id
 
 onMounted(() => {
+  accounts.load().catch(() => undefined)
   loadTasks()
   load()
   startTimer()
@@ -679,7 +715,9 @@ onBeforeUnmount(stopTimer)
           </div>
           <div v-if="t.paused_reason" class="t-paused" :title="`已暂停：${t.paused_reason}`">已暂停，需手动恢复</div>
           <div v-else-if="t.retry_at && !t.running" class="t-wait" :title="t.last_error || ''">闲鱼临时限制，{{ retryText(t) }}</div>
-          <div v-else-if="t.last_status === 'risk' && !t.running" class="t-wait" :title="t.last_error || ''">闲鱼临时限制，稍后再搜</div>
+          <div v-else-if="t.last_status === 'risk' && !t.running" class="t-wait" :title="t.last_error || ''">
+            {{ t.account_id == null ? '匿名通道受限，搜索已暂停' : '店铺号查询受限，搜索已暂停' }}
+          </div>
           <div class="t-ops" @click.stop>
             <el-button size="small" link type="primary" :icon="CaretRight" :loading="busy[`run-${t.id}`]" :disabled="t.running" @click="run(t)">搜索</el-button>
             <el-button size="small" link :icon="Edit" title="编辑" aria-label="编辑" @click="openEdit(t)" />
@@ -933,7 +971,15 @@ onBeforeUnmount(stopTimer)
       <template #actions>
         <el-button v-if="detail.result" :icon="TrendCharts" @click="openHistory(detail.result)">价格走势</el-button>
         <el-button v-if="detail.result" :icon="Bell" @click="watchPrice(detail.result)">添加到监控</el-button>
-        <el-button v-if="detail.result" :icon="Upload" @click="quickResell(detail.result)">转手发品</el-button>
+        <el-button
+          v-if="detail.result && canAddCandidate"
+          :icon="Plus"
+          :loading="addingCandidateId === detail.result.item_id"
+          @click="addToCandidate(detail.result)"
+        >
+          加入选品候选
+        </el-button>
+        <el-button v-if="detail.result && prefs.showSeller" :icon="Upload" @click="quickResell(detail.result)">转手发品</el-button>
       </template>
     </ItemDrawer>
 
@@ -1355,7 +1401,7 @@ onBeforeUnmount(stopTimer)
   margin-bottom: 28px;
 }
 .main-progress-bar :deep(.el-progress-bar__outer) {
-  background-color: #e2e8f0;
+  background-color: var(--xh-fill-strong);
   border-radius: 9999px;
   overflow: hidden;
 }

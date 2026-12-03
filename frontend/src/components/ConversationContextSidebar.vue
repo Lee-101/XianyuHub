@@ -25,10 +25,14 @@ import { copyText, fmtMoney, fmtTime, itemUrl } from '@/utils/format'
 const props = defineProps<{
   convId: number | null
   peerName?: string
+  sharedContext?: ConversationContext | null
+  sharedLoading?: boolean
+  useSharedContext?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'use-reply', text: string): void
+  (e: 'context-updated', context: ConversationContext): void
   (e: 'close'): void
 }>()
 
@@ -36,6 +40,7 @@ const router = useRouter()
 const loading = ref(false)
 const context = ref<ConversationContext | null>(null)
 const activeTab = ref<'item' | 'orders' | 'risk'>('item')
+let loadSeq = 0
 
 // 底价快捷修改
 const isEditingFloor = ref(false)
@@ -43,27 +48,52 @@ const inputFloorPrice = ref<number | null>(null)
 const floorSaving = ref(false)
 
 async function load() {
-  if (!props.convId) {
+  if (props.useSharedContext) return
+  const id = props.convId
+  const seq = ++loadSeq
+  if (!id) {
     context.value = null
+    loading.value = false
     return
   }
   loading.value = true
   isEditingFloor.value = false
   try {
-    const res = await getConversationContext(props.convId)
+    const res = await getConversationContext(id)
+    if (seq !== loadSeq || props.convId !== id) return
     context.value = res
     inputFloorPrice.value = res.item?.floor_price ?? null
-  } catch (err: any) {
+  } catch {
     // 拦截器通常会处理异常
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 watch(
+  () => props.sharedContext,
+  (val) => {
+    if (!props.useSharedContext) return
+    context.value = val ?? null
+    isEditingFloor.value = false
+    inputFloorPrice.value = val?.item?.floor_price ?? null
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.sharedLoading,
+  (val) => {
+    if (props.useSharedContext) loading.value = !!val
+  },
+  { immediate: true },
+)
+
+watch(
   () => props.convId,
   () => {
-    load()
+    isEditingFloor.value = false
+    if (!props.useSharedContext) void load()
   },
   { immediate: true },
 )
@@ -95,6 +125,7 @@ async function saveFloor() {
     if (props.convId) {
       const fresh = await getConversationContext(props.convId)
       context.value = fresh
+      emit('context-updated', fresh)
     }
   } catch {
     /* 拦截器已处理 */
@@ -415,7 +446,7 @@ const statusTagType = (st: string) => {
       </div>
 
       <!-- ==================== Tab 3: 买家画像 ==================== -->
-      <div v-show="activeTab === 'risk'" class="tab-content risk-tab">
+      <div v-if="activeTab === 'risk'" class="tab-content risk-tab">
         <BuyerRiskPanel v-if="convId" :conv-id="convId" @use-reply="useReply" />
       </div>
     </div>
@@ -427,7 +458,7 @@ const statusTagType = (st: string) => {
   width: 330px;
   flex-shrink: 0;
   border-left: 1px solid var(--xh-border);
-  background: #ffffff;
+  background: var(--xh-card);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -455,14 +486,14 @@ const statusTagType = (st: string) => {
   justify-content: space-between;
   padding: 0 10px;
   border-bottom: 1px solid var(--xh-border);
-  background: #fafbfc;
+  background: var(--xh-bg);
   flex-shrink: 0;
 }
 
 .sidebar-tabs {
   display: flex;
   gap: 4px;
-  background: #eef2f6;
+  background: var(--xh-fill);
   padding: 3px;
   border-radius: 8px;
 }
@@ -476,25 +507,25 @@ const statusTagType = (st: string) => {
   padding: 4px 8px;
   font-size: 12px;
   font-weight: 500;
-  color: #64748b;
+  color: var(--xh-text-2);
   border-radius: 6px;
   cursor: pointer;
   transition: all 0.15s ease;
 }
 
 .tab-btn:hover {
-  color: #0f172a;
+  color: var(--xh-text);
 }
 
 .tab-btn.active {
-  background: #ffffff;
+  background: var(--xh-card);
   color: var(--xh-primary, #059669);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
 }
 
 .order-badge {
-  background: var(--xh-primary, #059669);
+  background: var(--el-color-primary);
   color: #fff;
   font-size: 10px;
   line-height: 14px;
@@ -509,7 +540,7 @@ const statusTagType = (st: string) => {
 .close-btn {
   border: none;
   background: transparent;
-  color: #94a3b8;
+  color: var(--xh-disabled);
   cursor: pointer;
   padding: 6px;
   border-radius: 6px;
@@ -520,8 +551,8 @@ const statusTagType = (st: string) => {
 }
 
 .close-btn:hover {
-  background: #e2e8f0;
-  color: #0f172a;
+  background: var(--xh-fill-strong);
+  color: var(--xh-text);
 }
 
 /* 内容滚动区 */
@@ -544,8 +575,8 @@ const statusTagType = (st: string) => {
   display: flex;
   gap: 10px;
   padding: 10px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--xh-bg);
+  border: 1px solid var(--xh-border);
   border-radius: 8px;
 }
 
@@ -555,7 +586,7 @@ const statusTagType = (st: string) => {
   border-radius: 6px;
   overflow: hidden;
   flex-shrink: 0;
-  background: #e2e8f0;
+  background: var(--xh-fill-strong);
 }
 
 .item-cover {
@@ -569,7 +600,7 @@ const statusTagType = (st: string) => {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #94a3b8;
+  color: var(--xh-disabled);
   font-size: 24px;
 }
 
@@ -584,7 +615,7 @@ const statusTagType = (st: string) => {
 .item-title {
   font-size: 13px;
   font-weight: 600;
-  color: #1e293b;
+  color: var(--xh-text);
   text-decoration: none;
   line-height: 1.35;
 }
@@ -598,7 +629,7 @@ const statusTagType = (st: string) => {
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--xh-disabled);
   margin-top: 3px;
 }
 
@@ -629,7 +660,7 @@ const statusTagType = (st: string) => {
 }
 
 .jump-link:hover {
-  background: var(--xh-primary, #059669);
+  background: var(--el-color-primary);
   color: #fff;
   text-decoration: none;
 }
@@ -645,25 +676,25 @@ const statusTagType = (st: string) => {
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #e2e8f0;
-  color: #475569;
+  background: var(--xh-fill-strong);
+  color: var(--xh-text-2);
 }
 
 .status-chip.on_sale {
-  background: #dcfce7;
-  color: #15803d;
+  background: var(--xh-primary-soft);
+  color: color-mix(in srgb, var(--xh-success) 72%, var(--xh-text));
   font-weight: 600;
 }
 
 .status-chip.sold {
-  background: #fee2e2;
-  color: #b91c1c;
+  background: var(--el-color-danger-light-9);
+  color: color-mix(in srgb, var(--xh-danger) 80%, var(--xh-text));
 }
 
 /* 标价与底价安全矩阵 */
 .price-matrix-card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
+  background: var(--xh-card);
+  border: 1px solid var(--xh-border);
   border-radius: 8px;
   padding: 10px 12px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
@@ -682,13 +713,13 @@ const statusTagType = (st: string) => {
 }
 
 .floor-cell {
-  border-left: 1px dashed #e2e8f0;
+  border-left: 1px dashed var(--xh-border-strong);
   padding-left: 10px;
 }
 
 .m-label {
   font-size: 11px;
-  color: #64748b;
+  color: var(--xh-muted);
 }
 
 .m-label-row {
@@ -706,18 +737,18 @@ const statusTagType = (st: string) => {
 .price-text {
   font-size: 17px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--xh-text);
 }
 
 .floor-val {
   font-size: 17px;
   font-weight: 700;
-  color: #dc2626;
+  color: var(--xh-danger);
 }
 
 .floor-unset-tip {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--xh-disabled);
   line-height: 22px;
 }
 
@@ -740,7 +771,7 @@ const statusTagType = (st: string) => {
 .profit-bar {
   margin-top: 10px;
   padding-top: 8px;
-  border-top: 1px solid #f1f5f9;
+  border-top: 1px solid var(--xh-border);
   font-size: 11px;
   display: flex;
   align-items: baseline;
@@ -748,23 +779,23 @@ const statusTagType = (st: string) => {
 }
 
 .profit-label {
-  color: #64748b;
+  color: var(--xh-muted);
 }
 
 .profit-val {
-  color: #059669;
+  color: var(--xh-success);
   font-weight: 700;
 }
 
 .profit-sub {
-  color: #94a3b8;
+  color: var(--xh-disabled);
   font-size: 10px;
 }
 
 /* 自动发货卡片 */
 .binding-card {
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
+  background: var(--xh-primary-soft);
+  border: 1px solid var(--xh-primary-border);
   border-radius: 8px;
   padding: 10px 12px;
 }
@@ -782,7 +813,7 @@ const statusTagType = (st: string) => {
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
-  color: #166534;
+  color: var(--xh-text);
 }
 
 .bc-body {
@@ -790,34 +821,34 @@ const statusTagType = (st: string) => {
 }
 
 .bc-pool-name {
-  color: #1e293b;
+  color: var(--xh-text);
   font-weight: 500;
 }
 
 .bc-stock-row {
   margin-top: 4px;
   font-size: 11px;
-  color: #64748b;
+  color: var(--xh-muted);
 }
 
 .stock-val {
   font-weight: 700;
-  color: #059669;
+  color: var(--xh-success);
 }
 
 .stock-val.low-stock {
-  color: #dc2626;
+  color: var(--xh-danger);
 }
 
 .stock-warn {
-  color: #dc2626;
+  color: var(--xh-danger);
   margin-left: 4px;
 }
 
 /* 快捷促单话术 */
 .quick-phrases-card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
+  background: var(--xh-card);
+  border: 1px solid var(--xh-border);
   border-radius: 8px;
   padding: 10px 12px;
 }
@@ -835,7 +866,7 @@ const statusTagType = (st: string) => {
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
-  color: #334155;
+  color: var(--xh-text);
 }
 
 .phrases-list {
@@ -849,16 +880,16 @@ const statusTagType = (st: string) => {
   align-items: flex-start;
   gap: 8px;
   padding: 8px;
-  background: #f8fafc;
-  border: 1px solid #f1f5f9;
+  background: var(--xh-bg);
+  border: 1px solid var(--xh-border);
   border-radius: 6px;
   cursor: pointer;
   transition: all 0.15s ease;
 }
 
 .phrase-item:hover {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
+  background: var(--xh-primary-soft);
+  border-color: var(--xh-primary-border);
   transform: translateY(-1px);
 }
 
@@ -872,28 +903,28 @@ const statusTagType = (st: string) => {
 }
 
 .phrase-tag.tag-0 {
-  background: #e0f2fe;
-  color: #0369a1;
+  background: color-mix(in srgb, #0284c7 12%, var(--xh-card));
+  color: color-mix(in srgb, #0284c7 60%, var(--xh-text));
 }
 
 .phrase-tag.tag-1 {
-  background: #fef3c7;
-  color: #b45309;
+  background: var(--el-color-warning-light-9);
+  color: var(--xh-warning-text);
 }
 
 .phrase-tag.tag-2 {
-  background: #dcfce7;
-  color: #15803d;
+  background: var(--xh-primary-soft);
+  color: color-mix(in srgb, var(--xh-success) 72%, var(--xh-text));
 }
 
 .phrase-tag.tag-3 {
-  background: #f3e8ff;
-  color: #7e22ce;
+  background: color-mix(in srgb, #7c3aed 12%, var(--xh-card));
+  color: color-mix(in srgb, #7c3aed 50%, var(--xh-text));
 }
 
 .phrase-text {
   font-size: 12px;
-  color: #334155;
+  color: var(--xh-text-2);
   line-height: 1.4;
   flex: 1;
 }
@@ -906,8 +937,8 @@ const statusTagType = (st: string) => {
 }
 
 .order-card {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
+  background: var(--xh-card);
+  border: 1px solid var(--xh-border);
   border-radius: 8px;
   padding: 10px 12px;
   display: flex;
@@ -924,13 +955,13 @@ const statusTagType = (st: string) => {
 .oc-amount {
   font-size: 15px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--xh-text);
 }
 
 .oc-title {
   font-size: 12px;
   font-weight: 500;
-  color: #334155;
+  color: var(--xh-text-2);
   line-height: 1.4;
 }
 
@@ -939,12 +970,12 @@ const statusTagType = (st: string) => {
   display: flex;
   align-items: center;
   font-size: 11px;
-  color: #64748b;
+  color: var(--xh-muted);
   gap: 6px;
 }
 
 .oc-delivery-preview {
-  background: #f8fafc;
+  background: var(--xh-bg);
   border-radius: 4px;
   padding: 6px 8px;
   font-size: 11px;
@@ -952,12 +983,12 @@ const statusTagType = (st: string) => {
 }
 
 .dp-label {
-  color: #94a3b8;
+  color: var(--xh-disabled);
   margin-bottom: 2px;
 }
 
 .dp-content {
-  color: #0f172a;
+  color: var(--xh-text);
   word-break: break-all;
 }
 
@@ -972,28 +1003,28 @@ const statusTagType = (st: string) => {
 .no-order-box {
   padding: 28px 16px;
   text-align: center;
-  color: #94a3b8;
+  color: var(--xh-disabled);
 }
 
 .no-item-icon,
 .no-order-icon {
   font-size: 36px;
   margin-bottom: 8px;
-  color: #cbd5e1;
+  color: var(--xh-disabled);
 }
 
 .no-item-title,
 .no-order-title {
   font-size: 13px;
   font-weight: 600;
-  color: #475569;
+  color: var(--xh-text-2);
   margin-bottom: 4px;
 }
 
 .no-item-sub,
 .no-order-sub {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--xh-disabled);
   line-height: 1.5;
 }
 

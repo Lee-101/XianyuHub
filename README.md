@@ -21,6 +21,10 @@
 
 </div>
 
+## 工作台分支
+
+`fishpond-workbench` 基于原作者仓库，增加运营工作台、店铺角色权限、经营复盘、知识库和 Windows 桌面通知，并改进商品发布、同步和接口异常提示。管理员可以在运营知识库上传自己的资料。
+
 ## 项目简介
 
 **鱼塘管家 XianyuHub 是可部署在自己电脑或 NAS 上的闲鱼买卖助手，面向个人和小团队。** 将多个账号的消息、商品和订单集中到同一个工作台，减少反复搜货、回复和手动发货的操作。
@@ -42,7 +46,7 @@ https://github.com/user-attachments/assets/9ca97e36-2c26-4197-a4b3-8918a8c9f94f
 需要 Docker 24+。建议部署在家庭网络或 NAS 上，机房 IP 更容易触发闲鱼风控。
 
 ```bash
-git clone https://github.com/ln2146/XianyuHub.git
+git clone --branch fishpond-workbench https://github.com/Lee-101/XianyuHub.git
 cd XianyuHub/deploy
 cp .env.example .env    # 填写管理员密码和密钥，生成命令见文件内注释
 docker compose up -d --build

@@ -1,11 +1,32 @@
 from datetime import datetime
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base, IdMixin, TimestampMixin, utcnow
+
+SourcingKeyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+SourcingAmount = Annotated[int, Field(ge=0, le=100_000_000)]
+
+
+class SourcingProfile(BaseModel):
+    keywords: list[SourcingKeyword] = Field(default_factory=list, max_length=8)
+    excluded_keywords: list[SourcingKeyword] = Field(default_factory=list, max_length=12)
+    min_price_cents: SourcingAmount | None = None
+    max_price_cents: SourcingAmount | None = None
+    target_profit_cents: SourcingAmount | None = None
+
+    @model_validator(mode="after")
+    def coherent_prices(self):
+        if self.max_price_cents is not None:
+            if self.min_price_cents is not None and self.min_price_cents > self.max_price_cents:
+                raise ValueError("最低售价不能高于最高售价")
+            if self.target_profit_cents is not None and self.target_profit_cents > self.max_price_cents:
+                raise ValueError("目标利润不能高于最高售价")
+        return self
 
 
 class AccountSettings(BaseModel):
@@ -40,6 +61,7 @@ class AccountSettings(BaseModel):
     auto_polish: bool = False
     # 发布：上次使用的宝贝所在地，新草稿默认沿用
     publish_location: dict[str, Any] | None = None
+    sourcing_profile: SourcingProfile | None = None
 
 
 class XyAccount(IdMixin, TimestampMixin, Base):
@@ -75,6 +97,11 @@ class XyAccountCredential(IdMixin, Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class StoreRole(StrEnum):
+    SUPPORT = "support"
+    OPERATIONS = "operations"
+
+
 class AccountGrant(IdMixin, Base):
     """把账号授权给其他用户（客服 / 运营）。"""
 
@@ -83,6 +110,7 @@ class AccountGrant(IdMixin, Base):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("xy_accounts.id", ondelete="CASCADE"), index=True)
+    store_role: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class RiskEvent(IdMixin, Base):

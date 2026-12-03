@@ -12,6 +12,7 @@ class Role(StrEnum):
     ADMIN = "admin"
     OPERATOR = "operator"
     MEMBER = "member"
+    STAFF = "staff"
 
 
 class User(IdMixin, TimestampMixin, Base):
@@ -63,6 +64,7 @@ class LlmProvider(IdMixin, TimestampMixin, Base):
     kind: Mapped[str] = mapped_column(String(32))  # anthropic / openai_compatible
     base_url: Mapped[str] = mapped_column(String(256), default="")
     api_key_enc: Mapped[str] = mapped_column(Text, default="")
+    usage_query_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 三个档位分别对应：多模态判定与文案 / 客服回复 / 意图分类与粗筛
     model_vision: Mapped[str] = mapped_column(String(128), default="")
     model_chat: Mapped[str] = mapped_column(String(128), default="")

@@ -8,6 +8,7 @@
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from loguru import logger
@@ -40,14 +41,39 @@ _RATE_CODES = ("FAIL_SYS_TRAFFIC_LIMIT", "FAIL_SYS_FLOWLIMIT")
 CookieListener = Callable[[dict[str, str]], Awaitable[None] | None]
 
 
-def classify_ret(ret: list[str], data: Any, api: str) -> None:
+def _verification_url(value: Any, base: str = "") -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        url = urljoin(base, value.strip())
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.scheme != "https" or parts.username or parts.password or parts.port not in (None, 443):
+            return None
+    except ValueError:
+        return None
+    if not any(host == domain or host.endswith("." + domain) for domain in ("goofish.com", "taobao.com")):
+        return None
+    if not any(word in parts.path.lower() for word in ("punish", "_____tmd_____", "baxia")):
+        return None
+    return url
+
+
+def _usable_verification_url(url: str | None) -> str | None:
+    if url and urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1].lower() in ("undefined", "null"):
+        return None
+    return url
+
+
+def classify_ret(ret: list[str], data: Any, api: str, *, base: str = "") -> None:
     """根据 ret 抛出对应异常；成功时直接返回。"""
     if any(str(r).startswith("SUCCESS") for r in ret):
         return
     text = " ".join(str(r) for r in ret)
     blob = text + (json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else "")
     if any(code in text for code in _RISK_CODES) or any(w in blob for w in _RISK_WORDS):
-        url = data.get("url") if isinstance(data, dict) else None
+        url = _verification_url(data.get("url"), base) if isinstance(data, dict) else None
+        url = _usable_verification_url(url)
         raise RiskControlError(f"触发风控：{text}", punish_url=url, ret=ret, api=api)
     if any(code in text for code in _TOKEN_CODES):
         raise TokenExpiredError(text, ret=ret, api=api)
@@ -142,17 +168,35 @@ class MtopClient:
             except httpx.HTTPError as e:
                 raise NetworkError(f"请求失败：{e!r}", api=api) from e
             await self._absorb_cookies(resp)
+            if resp.is_redirect:
+                verification = _verification_url(resp.headers.get("location"), str(resp.url))
+                if verification:
+                    raise RiskControlError(
+                        "平台要求安全验证", punish_url=_usable_verification_url(verification), api=api,
+                    )
             try:
                 payload = resp.json()
             except ValueError as e:
-                if any(w in resp.text for w in _RISK_WORDS) or "punish" in str(resp.url):
-                    raise RiskControlError("被重定向到验证页", punish_url=str(resp.url), api=api) from e
+                if any(w in resp.text for w in _RISK_WORDS):
+                    raise RiskControlError("平台返回安全验证页面", api=api) from e
                 raise NetworkError(f"非 JSON 响应（HTTP {resp.status_code}）", api=api) from e
 
-            ret = payload.get("ret") or []
-            result = payload.get("data") or {}
+            if not isinstance(payload, dict):
+                raise NetworkError("闲鱼响应结构异常", api=api)
+            ret = payload.get("ret")
+            if isinstance(ret, str):
+                ret = [ret]
+            if ret is None:
+                ret = []
+            if not isinstance(ret, list):
+                raise NetworkError("闲鱼响应的结果码格式异常", api=api)
+            result = payload.get("data")
             try:
-                classify_ret(ret, result, api)
+                classify_ret(ret, result, api, base=str(resp.url))
+                if not result:
+                    return {}
+                if not isinstance(result, dict):
+                    raise NetworkError("闲鱼响应的数据结构异常", api=api)
                 return result
             except TokenExpiredError:
                 attempt += 1

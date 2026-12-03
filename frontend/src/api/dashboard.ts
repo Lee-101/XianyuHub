@@ -57,3 +57,25 @@ export interface Dashboard {
 }
 
 export const getDashboard = () => http.get<Dashboard>('/dashboard', { silent: true }).then((r) => r.data)
+
+export type GrowthPeriod = 'day' | 'week' | 'month'
+export type GrowthMetric = 'paid_amount' | 'paid_orders' | 'inquiries' | 'order_average'
+type GrowthTotals = Record<GrowthMetric, number | null>
+
+interface GrowthWindow {
+  start: string
+  end: string
+  totals: GrowthTotals
+}
+
+interface DashboardGrowth {
+  has_accounts: boolean
+  current: GrowthWindow
+  previous: GrowthWindow
+  clipped: boolean
+  points: { label: string; current: GrowthTotals | null; previous: GrowthTotals | null }[]
+}
+
+export const getDashboardGrowth = (period: GrowthPeriod, accountId: number | undefined, signal: AbortSignal) =>
+  http.get<DashboardGrowth>('/dashboard/growth', { params: { period, account_id: accountId }, signal, silent: true })
+    .then((r) => r.data)

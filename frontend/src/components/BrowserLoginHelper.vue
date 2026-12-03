@@ -2,7 +2,7 @@
 // 通过浏览器扩展一键读取这个浏览器里的闲鱼登录态；没装扩展时给出安装步骤
 import { onMounted, ref } from 'vue'
 import { CopyDocument, Lightning, Pointer } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { copyText } from '@/utils/format'
 import { getBrowserCookies, helperVersion, type HelperCookies } from '@/utils/loginHelper'
 
 const props = defineProps<{ expectUnb?: string }>()
@@ -42,8 +42,7 @@ async function fetchCookies() {
 const reload = () => window.location.reload()
 
 function copyExtensionsUrl() {
-  navigator.clipboard.writeText('chrome://extensions')
-  ElMessage.success('已复制 chrome://extensions 到剪贴板')
+  void copyText('chrome://extensions')
 }
 </script>
 
@@ -244,7 +243,7 @@ function copyExtensionsUrl() {
 /* 扩展安装指引样式 */
 .helper-guide-box {
   padding: 14px 16px;
-  background: #f8fafc;
+  background: var(--xh-bg);
 }
 
 .guide-header {
@@ -307,8 +306,8 @@ function copyExtensionsUrl() {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: #e2e8f0;
-  color: #475569;
+  background: var(--xh-fill-strong);
+  color: var(--xh-text-2);
   font-size: 11px;
   font-weight: 700;
   display: flex;
@@ -328,17 +327,17 @@ function copyExtensionsUrl() {
 .step-code {
   padding: 1px 6px;
   border-radius: 4px;
-  background: #ffffff;
+  background: var(--xh-card);
   border: 1px solid #cbd5e1;
   font-family: monospace;
   font-size: 11.5px;
-  color: #0f172a;
+  color: var(--xh-text);
 }
 
 .copy-btn {
   padding: 0 2px !important;
   height: auto !important;
-  color: #64748b;
+  color: var(--xh-muted);
 }
 
 .copy-btn:hover {

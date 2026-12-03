@@ -1,6 +1,7 @@
 import { http, toPaged } from './http'
 
-export type Role = 'admin' | 'operator' | 'member'
+export type Role = 'admin' | 'operator' | 'member' | 'staff'
+export type StoreRole = 'support' | 'operations'
 
 export interface UserOut {
   id: number
@@ -8,6 +9,7 @@ export interface UserOut {
   role: Role
   is_active: boolean
   last_login_at: string | null
+  store_roles?: Record<number, StoreRole>
 }
 
 export interface TokenOut {
@@ -51,6 +53,8 @@ export const changePassword = (old_password: string, new_password: string) =>
   http.post('/auth/password', { old_password, new_password })
 
 export const listUsers = () => http.get<UserOut[]>('/users').then((r) => r.data)
+export const listUserStoreGrants = (id: number) =>
+  http.get<{ account_id: number; store_role: StoreRole | null }[]>(`/users/${id}/store-grants`).then((r) => r.data)
 export const createUser = (body: UserCreate) => http.post<UserOut>('/users', body).then((r) => r.data)
 export const updateUser = (id: number, body: UserUpdate) =>
   http.patch<UserOut>(`/users/${id}`, body).then((r) => r.data)

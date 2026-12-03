@@ -6,28 +6,38 @@ import { BarChart, LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsCoreOption } from 'echarts/core'
+import { usePrefsStore } from '@/stores/prefs'
 
 echarts.use([LineChart, BarChart, PieChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, CanvasRenderer])
 
 const props = withDefaults(defineProps<{ option: EChartsCoreOption; height?: string }>(), { height: '240px' })
+const prefs = usePrefsStore()
 
 const el = ref<HTMLDivElement>()
 const chart = shallowRef<echarts.ECharts>()
 let ro: ResizeObserver | undefined
 
+function updateOption() {
+  chart.value?.setOption({ backgroundColor: 'transparent', ...props.option }, true)
+}
+
 onMounted(() => {
   if (!el.value) return
-  chart.value = echarts.init(el.value)
-  chart.value.setOption(props.option)
+  chart.value = echarts.init(el.value, prefs.theme)
+  updateOption()
   ro = new ResizeObserver(() => chart.value?.resize())
   ro.observe(el.value)
 })
 
 watch(
   () => props.option,
-  (opt) => chart.value?.setOption(opt, true),
+  updateOption,
   { deep: true },
 )
+watch(() => prefs.theme, (theme) => {
+  chart.value?.setTheme(theme)
+  updateOption()
+}, { flush: 'post' })
 
 onBeforeUnmount(() => {
   ro?.disconnect()

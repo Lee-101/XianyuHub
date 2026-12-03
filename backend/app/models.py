@@ -12,6 +12,12 @@ from app.domains.buyer.models import (  # noqa: F401
 )
 from app.domains.goods.models import MyItem, PublishDraftRecord  # noqa: F401
 from app.domains.message.models import ChatMessage, Conversation, ReplyRule, ReplySuggestion  # noqa: F401
+from app.domains.operations.models import (  # noqa: F401
+    OperationsCandidate,
+    OperationsDocument,
+    OperationsPassage,
+    OperationsReview,
+)
 from app.domains.order.models import (  # noqa: F401
     BuyerBlacklist,
     CardBinding,

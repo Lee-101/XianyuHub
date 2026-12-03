@@ -74,7 +74,7 @@ class MarketItemRecord(Base):
     __tablename__ = "market_items"
 
     item_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    title: Mapped[str] = mapped_column(String(256), default="")
+    title: Mapped[str] = mapped_column(Text, default="")
     price: Mapped[float | None] = mapped_column(Float, nullable=True)
     orig_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     want_cnt: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -84,11 +84,11 @@ class MarketItemRecord(Base):
     seller_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     seller_zhima: Mapped[str] = mapped_column(String(16), default="")
     seller_reg_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    image_url: Mapped[str] = mapped_column(String(512), default="")
+    image_url: Mapped[str] = mapped_column(Text, default="")
     images: Mapped[list[str]] = mapped_column(JSON, default=list)
     tags: Mapped[list[str]] = mapped_column(JSON, default=list)
     desc: Mapped[str] = mapped_column(Text, default="")
-    link: Mapped[str] = mapped_column(String(512), default="")
+    link: Mapped[str] = mapped_column(Text, default="")
     publish_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     detail_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

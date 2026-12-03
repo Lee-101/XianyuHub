@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from fastapi import HTTPException, status
 from loguru import logger
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -19,7 +19,9 @@ from app.core.crypto import get_vault
 from app.core.db import session_factory
 from app.core.events import Topics, bus
 from app.core.realtime import hub
-from app.domains.account.models import AccountGrant, RiskEvent, XyAccount
+from app.domains.account.access import accessible_account_ids as accessible_account_ids
+from app.domains.account.access import get_account_for as get_account_for
+from app.domains.account.models import RiskEvent, XyAccount
 from app.domains.account.store import DbSessionStore
 from app.domains.system.audit import record_audit
 from app.domains.system.models import Role, User
@@ -37,32 +39,6 @@ from app.runtime import get_runtime
 
 def account_id_from_key(key: str) -> int | None:
     return int(key.split(":", 1)[1]) if key.startswith("acc:") else None
-
-
-# ---------------------------------------------------------------- 访问控制
-async def accessible_account_ids(session: AsyncSession, user: User) -> list[int] | None:
-    """返回用户可访问的账号 ID；管理员返回 None 表示全部。"""
-    if user.role == Role.ADMIN:
-        return None
-    rows = await session.execute(
-        select(XyAccount.id).where(
-            or_(
-                XyAccount.owner_id == user.id,
-                XyAccount.id.in_(select(AccountGrant.account_id).where(AccountGrant.user_id == user.id)),
-            )
-        )
-    )
-    return [r[0] for r in rows]
-
-
-async def get_account_for(session: AsyncSession, user: User, account_id: int) -> XyAccount:
-    acc = await session.get(XyAccount, account_id)
-    if acc is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "账号不存在")
-    allowed = await accessible_account_ids(session, user)
-    if allowed is not None and acc.id not in allowed:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "账号不存在")
-    return acc
 
 
 # ---------------------------------------------------------------- 风控状态同步

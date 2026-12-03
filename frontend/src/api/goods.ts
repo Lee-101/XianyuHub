@@ -181,7 +181,9 @@ export interface CopyOut {
 }
 
 export const syncItems = (accountId: number) =>
-  http.post<Record<string, number>>(`/goods/accounts/${accountId}/sync`, null, { timeout: 120_000 }).then((r) => r.data)
+  http.post<{ total: number; created: number; updated: number; stats: number; partial?: boolean }>(
+    `/goods/accounts/${accountId}/sync`, null, { timeout: 120_000 },
+  ).then((r) => r.data)
 export const listItems = (params: { account_id?: number; status?: string; q?: string }) =>
   http.get<MyItem[]>('/goods/items', { params }).then((r) => r.data)
 export const updateItem = (id: number, body: ItemUpdate) =>
@@ -207,6 +209,7 @@ export const aiCopy = (image_ids: string[], hint: string) =>
   http.post<CopyOut>('/goods/ai-copy', { image_ids, hint }, { timeout: 180_000 }).then((r) => r.data)
 
 export const listDrafts = () => http.get<DraftOut[]>('/goods/drafts').then((r) => r.data)
+export const getDraft = (id: number) => http.get<DraftOut>(`/goods/drafts/${id}`).then((r) => r.data)
 /** AI 根据图片生成整份草稿（耗时较长，通常 30~90 秒） */
 export const aiDraft = (body: AiDraftIn) =>
   http.post<DraftOut>('/goods/ai-draft', body, { timeout: 300_000 }).then((r) => r.data)

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
@@ -11,6 +11,7 @@ from app.core.deps import CurrentUser, SessionDep
 from app.core.netguard import UnsafeTargetError, check_url
 from app.core.pagination import set_total
 from app.core.uploads import UploadId
+from app.domains.account.access import staff_route
 from app.domains.account.service import accessible_account_ids, get_account_for
 from app.domains.buyer.pipeline import load_seller_profile
 from app.domains.message.models import ChatMessage, Conversation
@@ -152,13 +153,16 @@ async def _pool_out(session, pool: CardPool) -> PoolOut:
 
 # ---------------------------------------------------------------- 订单
 @router.get("/orders", response_model=list[OrderOut])
+@staff_route("operations")
 async def list_orders(
     user: CurrentUser,
     session: SessionDep,
     response: Response,
     account_id: int | None = None,
+    order_pk: int | None = Query(None, ge=1),
     status_: str | None = Query(None, alias="status"),
     q: str | None = None,
+    item_id: str | None = Query(None, max_length=32),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> list[OrderOut]:
@@ -168,6 +172,10 @@ async def list_orders(
         stmt = stmt.where(Order.account_id.in_(ids))
     if account_id is not None:
         stmt = stmt.where(Order.account_id == account_id)
+    if order_pk is not None:
+        stmt = stmt.where(Order.id == order_pk)
+    if item_id is not None:
+        stmt = stmt.where(Order.item_id == item_id)
     if status_:
         # 支持逗号分隔的多个状态，例如 manual,risk_hold,deliver_failed（总览「待人工处理」）
         statuses = [st for st in status_.split(",") if st]
@@ -176,25 +184,6 @@ async def list_orders(
         stmt = stmt.where(Order.order_id.contains(q) | Order.item_title.contains(q) | Order.buyer_nick.contains(q))
     await set_total(response, session, stmt)
     orders = list((await session.execute(stmt.limit(limit).offset(offset))).scalars())
-    healed = False
-    now = datetime.now(UTC)
-    for o in orders:
-        if o.remote_status and o.status == OrderState.PENDING_PAY:
-            if any(k in o.remote_status for k in ("发货", "shipped", "收货")):
-                o.status = OrderState.DELIVERED
-                o.paid_at = o.paid_at or o.created_at or now
-                o.delivered_at = o.delivered_at or now
-                healed = True
-            elif any(k in o.remote_status for k in ("成功", "completed", "完成")):
-                o.status = OrderState.COMPLETED
-                o.paid_at = o.paid_at or o.created_at or now
-                o.delivered_at = o.delivered_at or now
-                healed = True
-            elif any(k in o.remote_status for k in ("关闭", "closed", "退款")):
-                o.status = OrderState.CLOSED
-                healed = True
-    if healed:
-        await session.commit()
     self_ship = await service.self_ship_order_ids(session, orders)
     return [OrderOut.model_validate(o).model_copy(update={"self_ship": o.id in self_ship}) for o in orders]
 
@@ -202,21 +191,6 @@ async def list_orders(
 @router.get("/orders/{order_pk}")
 async def get_order(order_pk: int, user: CurrentUser, session: SessionDep) -> dict[str, Any]:
     order = await _own_order(session, user, order_pk)
-    if order.remote_status and order.status == OrderState.PENDING_PAY:
-        now = datetime.now(UTC)
-        if any(k in order.remote_status for k in ("发货", "shipped", "收货")):
-            order.status = OrderState.DELIVERED
-            order.paid_at = order.paid_at or order.created_at or now
-            order.delivered_at = order.delivered_at or now
-            await session.commit()
-        elif any(k in order.remote_status for k in ("成功", "completed", "完成")):
-            order.status = OrderState.COMPLETED
-            order.paid_at = order.paid_at or order.created_at or now
-            order.delivered_at = order.delivered_at or now
-            await session.commit()
-        elif any(k in order.remote_status for k in ("关闭", "closed", "退款")):
-            order.status = OrderState.CLOSED
-            await session.commit()
     records = await session.execute(
         select(DeliveryRecord).where(DeliveryRecord.order_pk == order.id).order_by(DeliveryRecord.id)
     )

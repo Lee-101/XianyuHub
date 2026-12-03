@@ -111,3 +111,48 @@ export const testLlmProvider = (body: LlmProbeIn) =>
   http.post<{ ok: boolean; message: string; model: string }>('/llm/test', body, { timeout: 120_000 }).then((r) => r.data)
 export const fetchLlmModels = (body: LlmProbeIn) =>
   http.post<{ models: string[] }>('/llm/models', body, { timeout: 60_000 }).then((r) => r.data)
+
+export type UsageCurrency = 'USD' | 'CNY' | 'EUR' | 'credits'
+
+export interface LlmUsageSettings {
+  enabled: boolean
+  template: 'newapi'
+  base_url: string
+  user_id: string
+  timeout_seconds: number
+  refresh_minutes: number
+  quota_per_unit: number
+  currency: UsageCurrency
+  has_access_token: boolean
+}
+
+export type LlmUsageInput = Omit<LlmUsageSettings, 'has_access_token'> & { access_token?: string }
+
+export interface LlmUsageSnapshot {
+  checked_at: string
+  updated_at: string | null
+  balance: string | null
+  total_spending: string | null
+  today_spending: string | null
+  seven_day_spending: string | null
+  error: string | null
+}
+
+export interface LlmProviderUsage {
+  provider_id: number
+  provider_name: string
+  currency: UsageCurrency
+  refresh_minutes: number
+  snapshot: LlmUsageSnapshot | null
+}
+
+export const getLlmUsageSettings = (id: number) =>
+  http.get<LlmUsageSettings>(`/llm/providers/${id}/usage-config`).then((r) => r.data)
+export const saveLlmUsageSettings = (id: number, body: LlmUsageInput) =>
+  http.put<LlmUsageSettings>(`/llm/providers/${id}/usage-config`, body).then((r) => r.data)
+export const testLlmUsage = (id: number, body: LlmUsageInput) =>
+  http.post<LlmUsageSnapshot>(`/llm/providers/${id}/usage-test`, body).then((r) => r.data)
+export const listLlmUsage = () =>
+  http.get<LlmProviderUsage[]>('/llm/usage', { silent: true }).then((r) => r.data)
+export const refreshLlmUsage = (id: number) =>
+  http.post<LlmUsageSnapshot>(`/llm/providers/${id}/usage-refresh`, undefined, { silent: true }).then((r) => r.data)

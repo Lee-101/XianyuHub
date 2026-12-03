@@ -34,6 +34,18 @@ class BizError(GoofishError):
     """业务失败（商品不存在、状态不允许等），直接返回业务层。"""
 
 
+class ImageUploadRejectedError(BizError):
+    """图片上传被闲鱼拒绝，保留可安全显示的错误码。"""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class PolishLimitError(BizError):
+    """闲鱼返回该商品的每日擦亮限制。"""
+
+
 class VerificationRequiredError(BizError):
     """闲鱼要求本人在 App 里完成身份认证（实名 / 刷脸）后才能继续，verify_url 为手机扫码打开的认证页。"""
 
@@ -44,6 +56,10 @@ class VerificationRequiredError(BizError):
 
 class NetworkError(GoofishError):
     """网络层失败（超时、连接错误、非 JSON 响应）。"""
+
+
+class PublishOutcomeUnknownError(NetworkError):
+    """正式发布请求已尝试发送，无法凭回执确认商品是否创建。"""
 
 
 class RiskBlockedError(GoofishError):

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowLeft, Cpu, Document, Goods, Promotion, Refresh, Search, User, UserFilled } from '@element-plus/icons-vue'
 import {
   conversationEvidence,
+  getConversation,
   getConversationContext,
   handleSuggestion,
   listConversations,
@@ -15,6 +16,7 @@ import {
   testReply,
   type ChatMessage,
   type Conversation,
+  type ConversationContext,
   type ReplyPlan,
   type QuickReplyItem,
   type Suggestion,
@@ -25,11 +27,15 @@ import ConversationContextSidebar from '@/components/ConversationContextSidebar.
 import JsonBlock from '@/components/JsonBlock.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAccountsStore } from '@/stores/accounts'
+import { useAuthStore } from '@/stores/auth'
 import { useRealtimeStore, type RealtimeEvent } from '@/stores/realtime'
+import { positiveId } from '@/utils/desktopNotifications'
 import { useMobile } from '@/composables/useMobile'
 import { copyText, fmtRelative, fmtTime, intentText, itemUrl, sourceMap } from '@/utils/format'
 
 const accounts = useAccountsStore()
+const auth = useAuthStore()
+const supportAccounts = computed(() => accounts.list.filter(({ id }) => auth.hasStoreRole('support', id)))
 const router = useRouter()
 const route = useRoute()
 const realtime = useRealtimeStore()
@@ -40,10 +46,18 @@ const convs = ref<Conversation[]>([])
 const convLoading = ref(false)
 const convMoreLoading = ref(false)
 const convTotal = ref(0)
+const convFailed = ref(false)
+const pendingOnly = ref(false)
+let convRequest = 0
 const CONV_PAGE = 50
-const filter = reactive({ account_id: undefined as number | undefined, q: '' })
+const filter = reactive({ account_id: Number(route.query.account_id) || undefined, q: '' })
+const itemFilter = computed(() => typeof route.query.item_id === 'string' ? route.query.item_id : undefined)
 const currentId = ref<number | null>(null)
-const current = computed(() => convs.value.find((c) => c.id === currentId.value) || null)
+const linkedConversation = ref<Conversation | null>(null)
+const current = computed(() =>
+  convs.value.find((c) => c.id === currentId.value) ||
+  (linkedConversation.value?.id === currentId.value ? linkedConversation.value : null),
+)
 const currentProblem = computed(() =>
   current.value ? accounts.problemOf(accounts.list.find((x) => x.id === current.value?.account_id)) : null,
 )
@@ -68,29 +82,41 @@ function useSidebarReply(text: string) {
   }
 }
 
-const convParams = () => ({ account_id: filter.account_id, q: filter.q.trim() || undefined })
+const convParams = () => ({
+  account_id: filter.account_id, item_id: itemFilter.value, q: filter.q.trim() || undefined,
+  needs_reply: pendingOnly.value || undefined,
+})
 
 /** 重新加载会话列表；静默刷新（实时推送）时保留已加载的条数，避免“加载更多”的内容被收起 */
 async function loadConvs(silent = false) {
+  const request = ++convRequest
   if (!silent) convLoading.value = true
   try {
     const limit = silent ? Math.min(200, Math.max(CONV_PAGE, convs.value.length)) : CONV_PAGE
-    const res = await listConversations({ ...convParams(), limit, offset: 0 })
+    const res = await listConversations({ ...convParams(), limit, offset: 0 }, silent)
+    if (request !== convRequest) return
     convs.value = res.items
     convTotal.value = res.total
+    convFailed.value = false
+  } catch {
+    if (request === convRequest) convFailed.value = true
   } finally {
-    convLoading.value = false
+    if (request === convRequest) convLoading.value = false
   }
 }
 
 async function loadMoreConvs() {
+  const request = convRequest
   convMoreLoading.value = true
   try {
     const res = await listConversations({ ...convParams(), limit: CONV_PAGE, offset: convs.value.length })
+    if (request !== convRequest) return
     // 列表按最新消息排序，翻页期间可能有会话移动位置，按 id 去重
     const seen = new Set(convs.value.map((c) => c.id))
     convs.value = [...convs.value, ...res.items.filter((c) => !seen.has(c.id))]
     convTotal.value = res.total
+  } catch {
+    // 继续保留当前会话，可重试加载更多。
   } finally {
     convMoreLoading.value = false
   }
@@ -102,6 +128,10 @@ const msgLoading = ref(false)
 const hasOlder = ref(false)
 const suggestions = ref<Suggestion[]>([])
 const threadEl = ref<HTMLElement>()
+const threadFailed = ref(false)
+const readFailed = ref(false)
+const readThrough = new Map<number, number>()
+let threadRequest = 0
 
 function scrollBottom() {
   nextTick(() => {
@@ -112,23 +142,40 @@ function scrollBottom() {
 async function loadThread(silent = false) {
   const id = currentId.value
   if (!id) return
+  const request = ++threadRequest
   if (!silent) msgLoading.value = true
   try {
-    const [msgs, sugs] = await Promise.all([listMessages(id), listSuggestions(id).catch(() => [])])
-    if (currentId.value !== id) return
-    messages.value = msgs
-    hasOlder.value = msgs.length >= 100
+    const [msgs, sugs] = await Promise.all([
+      listMessages(id, undefined, silent), auth.isStaff ? [] : listSuggestions(id).catch(() => []),
+    ])
+    if (currentId.value !== id || request !== threadRequest) return
+    if (!messages.value.length) hasOlder.value = msgs.length >= 100
+    const merged = new Map(messages.value.map((message) => [message.id, message]))
+    for (const message of msgs) merged.set(message.id, message)
+    messages.value = [...merged.values()].sort((a, b) => a.id - b.id)
     suggestions.value = sugs
+    threadFailed.value = false
     scrollBottom()
+    void confirmRead(id, msgs.at(-1)?.id)
+  } catch {
+    if (currentId.value === id && request === threadRequest) threadFailed.value = true
   } finally {
-    msgLoading.value = false
+    if (request === threadRequest) msgLoading.value = false
   }
-  const conv = convs.value.find((c) => c.id === id)
-  if (conv?.unread) {
-    const count = conv.unread
-    await markRead(id).catch(() => undefined)
-    conv.unread = 0
-    realtime.decrementUnread(count)
+}
+
+async function confirmRead(id: number, through?: number) {
+  if (current.value?.id !== id || !through || document.visibilityState !== 'visible' || through <= (readThrough.get(id) ?? 0)) return
+  readThrough.set(id, through)
+  try {
+    await markRead(id, through)
+    if (currentId.value === id && readThrough.get(id) === through) readFailed.value = false
+    scheduleListRefresh()
+    void realtime.refreshUnread()
+  } catch {
+    if (readThrough.get(id) !== through) return
+    readThrough.delete(id)
+    if (currentId.value === id) readFailed.value = true
   }
 }
 
@@ -139,7 +186,9 @@ async function loadOlder() {
   const el = threadEl.value
   const prevHeight = el?.scrollHeight || 0
   const older = await listMessages(id, first.id)
-  messages.value = [...older, ...messages.value]
+  if (currentId.value !== id) return
+  const seen = new Set(messages.value.map((message) => message.id))
+  messages.value = [...older.filter((message) => !seen.has(message.id)), ...messages.value]
   hasOlder.value = older.length >= 100
   nextTick(() => {
     if (el) el.scrollTop = el.scrollHeight - prevHeight
@@ -148,9 +197,14 @@ async function loadOlder() {
 
 function select(c: Conversation) {
   if (currentId.value === c.id) return
+  if (route.query.conv && positiveId(route.query.conv) !== c.id) {
+    void router.replace({ query: { ...route.query, conv: undefined } })
+  }
   currentId.value = c.id
   messages.value = []
   suggestions.value = []
+  threadFailed.value = false
+  readFailed.value = false
   draft.value = ''
   loadQuickPhrases(c.id)
   loadThread()
@@ -164,16 +218,36 @@ const neutralPhrases: QuickReplyItem[] = [
 ]
 const quickPhrases = ref<QuickReplyItem[]>(neutralPhrases)
 const phraseError = ref('')
+const currentContext = ref<ConversationContext | null>(null)
+const contextLoading = ref(false)
+let contextSeq = 0
 
 async function loadQuickPhrases(id: number) {
+  const seq = ++contextSeq
   quickPhrases.value = neutralPhrases
   phraseError.value = ''
+  currentContext.value = null
+  if (auth.isStaff) {
+    contextLoading.value = false
+    return
+  }
+  contextLoading.value = true
   try {
     const context = await getConversationContext(id)
-    if (currentId.value === id) quickPhrases.value = context.quick_replies
+    if (seq !== contextSeq || currentId.value !== id) return
+    currentContext.value = context
+    quickPhrases.value = context.quick_replies
   } catch (error) {
-    if (currentId.value === id) phraseError.value = `商品话术读取失败：${errorMessage(error)}。可使用中性接待话术或重试。`
+    if (seq !== contextSeq || currentId.value !== id) return
+    phraseError.value = `商品话术读取失败：${errorMessage(error)}。可使用中性接待话术或重试。`
+  } finally {
+    if (seq === contextSeq) contextLoading.value = false
   }
+}
+
+function onContextUpdated(fresh: ConversationContext) {
+  currentContext.value = fresh
+  quickPhrases.value = fresh.quick_replies
 }
 
 function insertPhrase(phrase: string) {
@@ -210,14 +284,18 @@ const sending = ref(false)
 
 async function send() {
   const text = draft.value.trim()
-  if (!text || !currentId.value) return
+  const id = currentId.value
+  if (!text || !id || sending.value) return
   sending.value = true
   try {
-    const msg = await sendMessage(currentId.value, text)
-    if (!messages.value.some((m) => m.id === msg.id)) messages.value.push(msg)
-    draft.value = ''
-    scrollBottom()
-    loadConvs(true)
+    const msg = await sendMessage(id, text)
+    if (currentId.value === id) {
+      if (!messages.value.some((m) => m.id === msg.id)) messages.value.push(msg)
+      if (draft.value.trim() === text) draft.value = ''
+      scrollBottom()
+      void loadThread(true)
+    }
+    void loadConvs(true)
   } catch {
     /* 拦截器已提示 */
   } finally {
@@ -306,54 +384,79 @@ const planExtra = computed(() => {
 
 // ---------------------------------------------------------------- 实时推送
 let refreshTimer: number | undefined
+let threadTimer: number | undefined
 function scheduleListRefresh() {
   // 合并短时间内的多次推送
   window.clearTimeout(refreshTimer)
   refreshTimer = window.setTimeout(() => loadConvs(true), 400)
 }
 
-async function onRealtime(ev: RealtimeEvent) {
+function refreshActiveThread() {
+  window.clearTimeout(threadTimer)
+  threadTimer = window.setTimeout(() => { void loadThread(true) }, 120)
+}
+
+function onRealtime(ev: RealtimeEvent) {
   const convId = ev.data.conversation_id
   if (ev.event === 'message') {
     scheduleListRefresh()
-    if (convId && convId === currentId.value) {
-      const fresh = await listMessages(convId).catch(() => null)
-      if (fresh && currentId.value === convId) {
-        messages.value = fresh
-        scrollBottom()
-        markRead(convId).catch(() => undefined)
-      }
-    }
+    if (convId && convId === current.value?.id) refreshActiveThread()
   } else if (ev.event === 'suggestion') {
     scheduleListRefresh()
-    if (convId && convId === currentId.value) {
-      suggestions.value = await listSuggestions(convId).catch(() => suggestions.value)
-    }
+    if (!auth.isStaff && convId && convId === current.value?.id) refreshActiveThread()
   }
 }
 
+function refreshAfterReturn() {
+  if (document.visibilityState !== 'visible') return
+  scheduleListRefresh()
+  if (current.value) refreshActiveThread()
+}
+
 let unsubscribe: (() => void) | undefined
+watch(() => route.query.account_id, (accountId) => { filter.account_id = Number(accountId) || undefined })
+watch(() => [filter.account_id, itemFilter.value] as const, ([id, item]) => {
+  if (id && current.value?.account_id !== id) currentId.value = null
+  if (item && current.value?.item_id !== item) currentId.value = null
+  convs.value = []
+  convTotal.value = 0
+  void loadConvs()
+})
+watch(() => realtime.connected, (connected) => { if (connected) refreshAfterReturn() })
+watch(pendingOnly, () => { void loadConvs() })
+watch(() => route.query.conv, async (value, _, onCleanup) => {
+  const id = positiveId(value)
+  if (!id) return
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  try {
+    const conversation = convs.value.find((c) => c.id === id) || await getConversation(id)
+    if (cancelled) return
+    linkedConversation.value = conversation
+    select(conversation)
+  } catch {
+    // The API handles unavailable conversations and revoked access.
+  }
+}, { immediate: true })
 onMounted(() => {
   accounts.refreshHealth()
-  loadConvs().then(() => {
-    // 从总览等页面带 ?conv=<id> 进来时直接打开该会话
-    const target = Number(route.query.conv)
-    const conv = target ? convs.value.find((c) => c.id === target) : undefined
-    if (conv) select(conv)
-  })
+  void loadConvs()
   unsubscribe = realtime.subscribe(onRealtime)
+  document.addEventListener('visibilitychange', refreshAfterReturn)
 })
 onBeforeUnmount(() => {
   unsubscribe?.()
   window.clearTimeout(refreshTimer)
+  window.clearTimeout(threadTimer)
+  document.removeEventListener('visibilitychange', refreshAfterReturn)
 })
 
 function bubbleClass(m: ChatMessage) {
   return [m.direction === 'in' ? 'in' : 'out', sourceMap[m.source]?.cls || 'src-system']
 }
 
-const showList = computed(() => !isMobile.value || !currentId.value)
-const showThread = computed(() => !isMobile.value || !!currentId.value)
+const showList = computed(() => !isMobile.value || !current.value)
+const showThread = computed(() => !isMobile.value || !!current.value)
 </script>
 
 <template>
@@ -361,16 +464,26 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
     <!-- 会话列表 -->
     <section v-show="showList" class="list-pane">
       <div class="list-head">
-        <el-select v-model="filter.account_id" clearable placeholder="全部账号" size="small" class="acc-sel" @change="loadConvs()">
-          <el-option v-for="a in accounts.list" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
+        <el-select v-model="filter.account_id" clearable placeholder="全部账号" size="small" class="acc-sel">
+          <el-option v-for="a in supportAccounts" :key="a.id" :value="a.id" :label="a.remark || a.nickname || a.unb" />
         </el-select>
         <el-button size="small" :icon="Refresh" :loading="convLoading" circle @click="loadConvs()" />
       </div>
       <div class="list-search">
         <el-input v-model="filter.q" size="small" placeholder="搜索买家 / 消息" clearable :prefix-icon="Search" @keyup.enter="loadConvs()" @clear="loadConvs()" />
+        <el-tag v-if="itemFilter" closable class="item-filter" @close="router.replace({ query: { ...route.query, item_id: undefined } })">
+          商品 {{ itemFilter }}
+        </el-tag>
+      </div>
+      <div class="list-search">
+        <el-button size="small" :type="pendingOnly ? 'primary' : 'default'" :aria-pressed="pendingOnly"
+          @click="pendingOnly = !pendingOnly">只看待回复</el-button>
       </div>
       <el-scrollbar v-loading="convLoading && !convs.length" class="list-scroll">
-        <el-empty v-if="!convLoading && !convs.length" description="暂无会话" :image-size="60" />
+        <el-alert v-if="convFailed" title="会话列表加载失败" type="warning" :closable="false">
+          <el-button link type="primary" size="small" @click="loadConvs()">重试</el-button>
+        </el-alert>
+        <el-empty v-if="!convLoading && !convFailed && !convs.length" :description="pendingOnly ? '暂无待回复会话' : '暂无会话'" :image-size="60" />
         <div
           v-for="c in convs"
           :key="c.id"
@@ -388,6 +501,7 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
             </div>
             <div class="conv-bottom">
               <span class="conv-last ellipsis">{{ c.last_message }}</span>
+              <el-tag v-if="c.needs_reply" size="small" type="warning" effect="plain">待回复</el-tag>
               <el-tag v-if="c.in_takeover" size="small" type="warning" effect="plain" class="tk">接管中</el-tag>
             </div>
             <div class="conv-acc-row">
@@ -441,6 +555,7 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
           </div>
           <div class="th-right">
             <el-button
+              v-if="!auth.isStaff"
               size="small"
               :type="showContextSidebar ? 'primary' : 'default'"
               :icon="Goods"
@@ -462,8 +577,8 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
               </div>
               <el-button size="small" type="primary" class="full" @click="applyTakeover(takeoverMinutes)">确定接管</el-button>
             </el-popover>
-            <el-button size="small" type="danger" plain :icon="UserFilled" @click="buyerRiskOpen = true">买家画像</el-button>
-            <el-dropdown trigger="click">
+            <el-button v-if="!auth.isStaff" size="small" type="danger" plain :icon="UserFilled" @click="buyerRiskOpen = true">买家画像</el-button>
+            <el-dropdown v-if="!auth.isStaff" trigger="click">
               <el-button size="small">
                 更多
                 <el-icon class="el-icon--right"><ArrowDown /></el-icon>
@@ -489,6 +604,7 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
         >
           <span class="small">期间收不到买家新消息，自动回复和发送都会失败。</span>
           <el-button
+            v-if="!auth.isStaff"
             link
             type="primary"
             size="small"
@@ -498,6 +614,9 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
           </el-button>
         </el-alert>
 
+        <el-alert v-if="threadFailed || readFailed" :title="threadFailed ? '聊天记录刷新失败' : '标记已读失败，未读状态仍保留'" type="warning" :closable="false">
+          <el-button link type="primary" size="small" @click="loadThread()">重试</el-button>
+        </el-alert>
         <div ref="threadEl" v-loading="msgLoading" class="thread">
           <div v-if="hasOlder" class="older"><el-button link size="small" @click="loadOlder">加载更早的消息</el-button></div>
           <template v-for="m in messages" :key="m.id">
@@ -579,16 +698,20 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
 
     <!-- 商品与订单上下文侧边栏 (桌面端内嵌) -->
     <ConversationContextSidebar
-      v-if="current && showContextSidebar && !isMobile"
+      v-if="!auth.isStaff && current && showContextSidebar && !isMobile"
       :conv-id="current.id"
       :peer-name="current.peer_name"
+      :shared-context="currentContext"
+      :shared-loading="contextLoading"
+      use-shared-context
       @use-reply="useSidebarReply"
+      @context-updated="onContextUpdated"
       @close="showContextSidebar = false"
     />
 
     <!-- 移动端侧边抽屉 -->
     <el-drawer
-      v-if="isMobile"
+      v-if="!auth.isStaff && isMobile"
       v-model="showMobileSidebar"
       title="商品与订单看板"
       size="92%"
@@ -598,7 +721,11 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
         v-if="current"
         :conv-id="current.id"
         :peer-name="current.peer_name"
+        :shared-context="currentContext"
+        :shared-loading="contextLoading"
+        use-shared-context
         @use-reply="useSidebarReply"
+        @context-updated="onContextUpdated"
         @close="showMobileSidebar = false"
       />
     </el-drawer>
@@ -686,6 +813,7 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
   padding: 0 10px 8px;
   border-bottom: 1px solid var(--xh-border);
 }
+.item-filter { margin-top: 8px; max-width: 100%; }
 .list-scroll {
   flex: 1;
   min-height: 0;
@@ -904,33 +1032,33 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
 }
 /* 按消息来源区分配色 */
 .src-buyer {
-  background: #fff;
+  background: var(--xh-card);
   border-color: var(--xh-border);
 }
 .src-manual {
-  background: #ecf5ff;
-  border-color: #c6e2ff;
+  background: color-mix(in srgb, var(--el-color-primary) 12%, var(--xh-card));
+  border-color: color-mix(in srgb, var(--el-color-primary) 28%, var(--xh-border));
 }
 .src-ai {
-  background: #e9f5f0;
-  border-color: #bce2d2;
+  background: var(--xh-primary-soft);
+  border-color: var(--xh-primary-border);
 }
 .src-keyword {
-  background: #fdf6ec;
-  border-color: #f5dab1;
+  background: color-mix(in srgb, var(--el-color-warning) 12%, var(--xh-card));
+  border-color: color-mix(in srgb, var(--el-color-warning) 30%, var(--xh-border));
 }
 .src-delivery {
-  background: #f0f9eb;
-  border-color: #c2e7b0;
+  background: color-mix(in srgb, var(--xh-success) 12%, var(--xh-card));
+  border-color: color-mix(in srgb, var(--xh-success) 30%, var(--xh-border));
 }
 .src-system {
-  background: #f4f4f5;
-  border-color: #e9e9eb;
+  background: var(--xh-bg);
+  border-color: var(--xh-border);
 }
 .sugs {
   border-top: 1px solid var(--xh-border);
   padding: 8px 14px;
-  background: #fbfdfc;
+  background: var(--xh-bg);
   max-height: 34%;
   overflow-y: auto;
 }
@@ -944,7 +1072,7 @@ const showThread = computed(() => !isMobile.value || !!currentId.value)
   border-radius: 8px;
   padding: 8px 10px;
   margin-bottom: 6px;
-  background: #fff;
+  background: var(--xh-card);
 }
 .sug-text {
   white-space: pre-wrap;

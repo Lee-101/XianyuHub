@@ -9,7 +9,7 @@ import pytest
 import respx
 
 from app.goofish.dto import ImEventType, SearchQuery, SystemNotice
-from app.goofish.errors import BizError, RiskControlError, SessionExpiredError, TokenExpiredError
+from app.goofish.errors import BizError, NetworkError, RiskControlError, SessionExpiredError, TokenExpiredError
 from app.goofish.parsers.common import parse_price
 from app.goofish.parsers.im import classify_notice, extract_order_id, parse_message
 from app.goofish.parsers.market import build_search_payload, parse_detail, parse_fish_tags, parse_search
@@ -73,11 +73,19 @@ def test_classify_ret(ret, exc):
 
 def test_classify_ret_carries_punish_url():
     with pytest.raises(RiskControlError) as ei:
-        classify_ret(["FAIL_SYS_USER_VALIDATE"], {"url": "https://x/punish?x5secdata=1"}, "api")
+        classify_ret(["FAIL_SYS_USER_VALIDATE"], {"url": "https://h5api.m.goofish.com/punish?x5secdata=1"}, "api")
     assert ei.value.punish_url.endswith("x5secdata=1")
 
 
 # ---------------------------------------------------------------- mtop client
+@pytest.mark.parametrize("payload", [[], {"ret": 3}, {"ret": ["SUCCESS"], "data": [1]}])
+async def test_mtop_classifies_unexpected_json_as_upstream_protocol_error(payload):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    async with MtopClient({}, transport=transport) as client:
+        with pytest.raises(NetworkError):
+            await client.call("mtop.fixture")
+
+
 @respx.mock
 async def test_mtop_client_retries_after_token_refresh():
     calls = []
@@ -113,6 +121,28 @@ async def test_mtop_client_risk_detection_on_html():
     async with MtopClient({"_m_h5_tk": "a_1"}) as client:
         with pytest.raises(RiskControlError):
             await client.call("mtop.risky", {})
+
+
+@pytest.mark.parametrize(
+    ("location", "exception", "verification"),
+    [
+        ("/punish", RiskControlError, "https://h5api.m.goofish.com/punish"),
+        ("/_____tmd_____/undefined", RiskControlError, None),
+        ("https://external.example/landing", NetworkError, None),
+    ],
+)
+async def test_mtop_client_classifies_verification_redirect_without_following(location, exception, verification):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(302, headers={"Location": location})
+
+    async with MtopClient({}, transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(exception) as error:
+            await client.call("mtop.fixture")
+    assert calls == ["/h5/mtop.fixture/1.0/"]
+    assert getattr(error.value, "punish_url", None) == verification
 
 
 # ---------------------------------------------------------------- market parsers
@@ -263,6 +293,14 @@ def test_parse_paid_system_message_with_order_id():
     ev = parse_message(chat_message("[我已付款，等待你发货]", {"6": {"3": {"5": card}}}))
     assert ev.is_system and ev.notice == SystemNotice.PAID
     assert ev.order_id == "4400123456789"
+
+
+def test_ordinary_text_keeps_order_words_as_chat():
+    text = "[退款多久到账]"
+    content = json.dumps({"contentType": 1, "text": {"text": text}})
+    event = parse_message(chat_message(text, {"6": {"3": {"5": content}}}))
+    assert event.type == ImEventType.CHAT
+    assert not event.is_system and event.notice == SystemNotice.NONE and event.order_id is None
 
 
 def test_parse_order_status_and_typing():

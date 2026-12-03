@@ -4,6 +4,7 @@
 匿名搜索遇到风控且启用了浏览器通道时，自动降级到浏览器通道。
 """
 
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -11,12 +12,18 @@ from urllib.parse import quote
 import httpx
 from loguru import logger
 
+from app.core.uploads import IMAGE_EXTENSIONS, sniff_image
 from app.goofish.dto import ItemDetail, SearchPage, SearchQuery, SellerProfile
 from app.goofish.errors import (
     BizError,
     ChannelUnavailableError,
+    ImageUploadRejectedError,
     NetworkError,
+    PolishLimitError,
+    PublishOutcomeUnknownError,
+    RateLimitedError,
     RiskControlError,
+    SessionExpiredError,
     VerificationRequiredError,
 )
 from app.goofish.guard.guard import ANON, RiskGuard
@@ -135,14 +142,16 @@ class GoofishGateway:
         return await self.guard.run(account_key(account_id), action, _do)
 
     # ================================================================ 买家侧
-    async def search_items(self, query: SearchQuery, account_id: int | None = None) -> SearchPage:
+    async def search_items(
+        self, query: SearchQuery, account_id: int | None = None, *, browser_fallback: bool = True,
+    ) -> SearchPage:
         try:
             data = await self._call(
                 account_id, Action.SEARCH, "mtop.taobao.idlemtopsearch.pc.search", build_search_payload(query)
             )
             return parse_search(data, query.page)
         except RiskControlError:
-            if self.browser is None:
+            if not browser_fallback or self.browser is None:
                 raise
             logger.warning("协议通道搜索触发风控，降级到浏览器通道 keyword={}", query.keyword)
             return await self.guard.run("browser", Action.SEARCH, lambda: self.browser.search(query))
@@ -210,33 +219,65 @@ class GoofishGateway:
             "mtop.idle.web.xyh.item.list",
             {"needGroupInfo": False, "pageNumber": page, "userId": user_id, "pageSize": 20},
         )
-        return parse_user_items(data)
+        if not isinstance(data.get("cardList"), list) or str(data.get("nextPage")).strip().lower() not in {
+            "true", "false", "0", "1",
+        }:
+            raise NetworkError("闲鱼商品列表缺少有效的列表或分页状态")
+        try:
+            return parse_user_items(data)
+        except (AttributeError, TypeError, ValueError) as e:
+            raise NetworkError("闲鱼商品列表返回结构异常") from e
 
     async def upload_image(self, account_id: int, content: bytes, filename: str) -> UploadedImage:
+        media_type = sniff_image(content)
+        if media_type is None:
+            raise ValueError("只支持 JPG / PNG / WEBP 图片")
+        filename = filename.rsplit(".", 1)[0] + IMAGE_EXTENSIONS[media_type]
+
         async def _do() -> UploadedImage:
             client = await self._client(account_id)
-            async with httpx.AsyncClient(
-                proxy=await self.store.get_proxy(account_id), transport=self._transport, timeout=60
-            ) as http:
-                resp = await http.post(
-                    UPLOAD_URL,
-                    params={"floderId": "0", "appkey": "xy_chat", "_input_charset": "utf-8"},
-                    files={"file": (filename, content, "image/jpeg")},
-                    headers={
-                        "Cookie": dump_cookie_str(client.cookies),
-                        "User-Agent": DEFAULT_UA,
-                        "Origin": "https://www.goofish.com",
-                        "Referer": "https://www.goofish.com/",
-                    },
-                )
             try:
-                obj = resp.json().get("object") or {}
+                async with httpx.AsyncClient(
+                    proxy=await self.store.get_proxy(account_id), transport=self._transport, timeout=60
+                ) as http:
+                    resp = await http.post(
+                        UPLOAD_URL,
+                        params={"floderId": "0", "appkey": "xy_chat", "_input_charset": "utf-8"},
+                        files={"file": (filename, content, media_type)},
+                        headers={
+                            "Cookie": dump_cookie_str(client.cookies),
+                            "User-Agent": DEFAULT_UA,
+                            "Origin": "https://www.goofish.com",
+                            "Referer": "https://www.goofish.com/",
+                        },
+                    )
+            except httpx.RequestError as e:
+                raise NetworkError("连接闲鱼图片服务失败") from e
+            if resp.status_code == 401:
+                raise SessionExpiredError("闲鱼图片上传需要重新登录账号")
+            if resp.status_code == 429:
+                raise RateLimitedError("闲鱼图片服务请求过于频繁")
+            if resp.status_code >= 500:
+                raise NetworkError(f"闲鱼图片服务暂不可用（HTTP {resp.status_code}）")
+            try:
+                result = resp.json()
             except ValueError as e:
                 raise NetworkError("图片上传返回非 JSON") from e
-            if not obj.get("url"):
-                raise BizError(f"图片上传失败：{resp.text[:200]}")
-            w, _, h = str(obj.get("pix", "0x0")).partition("x")
-            return UploadedImage(url=obj["url"], width=int(w or 0), height=int(h or 0))
+            if not isinstance(result, dict):
+                raise NetworkError("图片上传返回格式异常")
+            if result.get("success") is False or not resp.is_success or result.get("errorCode") == "PICTURE_NOT_SAFE":
+                code = result.get("errorCode")
+                code = code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", code) else None
+                tail = f"（{code}）" if code else ""
+                raise ImageUploadRejectedError(f"闲鱼拒绝上传图片{tail}，请在闲鱼 App 核验", code=code)
+            obj = result.get("object")
+            if not isinstance(obj, dict) or not isinstance(obj.get("url"), str) or not obj["url"].strip():
+                raise NetworkError("闲鱼图片服务未返回图片地址")
+            w, _, h = str(obj.get("pix") or "0x0").partition("x")
+            try:
+                return UploadedImage(url=obj["url"], width=int(w or 0), height=int(h or 0))
+            except ValueError as e:
+                raise NetworkError("闲鱼图片服务返回的尺寸无效") from e
 
         return await self.guard.run(account_key(account_id), Action.UPLOAD, _do)
 
@@ -293,6 +334,8 @@ class GoofishGateway:
         payload = build_publish_payload(draft, category, address)
         try:
             data = await self._call(account_id, Action.PUBLISH, "mtop.idle.pc.idleitem.publish", payload)
+        except NetworkError as e:
+            raise PublishOutcomeUnknownError(str(e), api=e.api) from e
         except BizError as e:
             if "VERIFY_INFO" in str(e) or "未通过认证" in str(e):
                 # 闲鱼要求发布前完成身份认证（实名 / 刷脸），只能本人在 App 里做
@@ -307,11 +350,16 @@ class GoofishGateway:
             raise
         item_id = str(data.get("itemId") or dig(data, "item", "itemId", default="") or "")
         if not item_id:
-            raise BizError(f"发布未返回商品 ID：{str(data)[:200]}")
+            raise PublishOutcomeUnknownError("闲鱼发布回执未返回商品 ID")
         return item_id
 
     async def polish_item(self, account_id: int, item_id: str) -> None:
-        await self._call(account_id, Action.POLISH, "mtop.taobao.idle.item.polish", {"itemId": item_id})
+        try:
+            await self._call(account_id, Action.POLISH, "mtop.taobao.idle.item.polish", {"itemId": item_id})
+        except BizError as e:
+            if "只能擦亮一次" in str(e):
+                raise PolishLimitError("闲鱼返回每日擦亮次数限制，请以 App 内这件商品的擦亮状态为准") from e
+            raise
 
     async def offline_item(self, account_id: int, item_id: str) -> None:
         await self._call(

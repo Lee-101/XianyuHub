@@ -1,11 +1,14 @@
 import json
+from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 import respx
 from sqlalchemy import select
 
 from app.core.db import session_factory
-from app.domains.goods.models import MyItem
+from app.domains.goods import service
+from app.domains.goods.models import ItemStatus, MyItem
 from app.domains.system.models import AuditLog
 from app.intelligence.llm import LLMGateway, LLMResult, set_llm
 from tests.test_accounts import COOKIES, mock_probe
@@ -106,6 +109,7 @@ async def test_upload_draft_and_publish(admin_client):
     r = await admin_client.post(f"/api/v1/goods/drafts/{draft_id}/publish")
     assert r.status_code == 200, r.text
     assert r.json()["item_id"] == "880001" and upload.called
+    assert b"Content-Type: image/png" in upload.calls[0].request.content
     sent = json.loads(dict(httpx.QueryParams(publish.calls[0].request.content.decode()))["data"])
     assert sent["itemPriceDTO"]["priceInCent"] == "89900"
     assert sent["imageInfoDOList"][0]["url"] == "https://img.alicdn.com/x.png"
@@ -132,6 +136,112 @@ NEARBY = {
     "poiId": "B00155FAKE",
     "prov": "上海",
 }
+
+
+@respx.mock
+async def test_publish_identifies_rejected_image_without_sending_listing(admin_client):
+    account_id = await make_account(admin_client)
+    image_ids = []
+    for index in range(2):
+        response = await admin_client.post("/api/v1/goods/uploads", files={"file": (f"{index}.png", PNG, "image/png")})
+        image_ids.append(response.json()["id"])
+    draft = await admin_client.post("/api/v1/goods/drafts", json={
+        "account_id": account_id, "title": "测试商品", "desc": "测试图文", "image_ids": image_ids, "price": 99,
+    })
+    assert draft.status_code == 201
+    draft_id = draft.json()["id"]
+    uploads = respx.post("https://stream-upload.goofish.com/api/upload.api").mock(side_effect=[
+        httpx.Response(200, json={"object": {"url": "https://img.alicdn.com/x.png", "pix": "80x60"}}),
+        httpx.Response(200, json={"success": False, "errorCode": "PICTURE_NOT_SAFE", "message": "raw response"}),
+    ])
+    publish = respx.post(url__regex=r".*idleitem\.publish.*").mock(return_value=ok({"itemId": "880001"}))
+    response = await admin_client.post(f"/api/v1/goods/drafts/{draft_id}/publish")
+    assert response.status_code == 422
+    assert "第 2 张" in response.json()["detail"] and "PICTURE_NOT_SAFE" in response.json()["detail"]
+    assert "raw response" not in response.text and uploads.call_count == 2 and not publish.called
+    row = (await admin_client.get(f"/api/v1/goods/drafts/{draft_id}")).json()
+    assert row["status"] == "failed" and row["item_id"] is None
+    async with session_factory()() as s:
+        audit = await s.scalar(select(AuditLog).where(AuditLog.action == "goods.publish"))
+        assert not audit.success
+        assert audit.detail["stage"] == "upload_image" and audit.detail["image_index"] == 2
+        assert audit.detail["upstream_code"] == "PICTURE_NOT_SAFE"
+
+
+@respx.mock
+async def test_goods_sync_keeps_unseen_item_on_partial_or_invalid_response(admin_client, monkeypatch):
+    account_id = await make_account(admin_client)
+    monkeypatch.setattr(service, "refresh_listing_stats", AsyncMock(return_value=0))
+    async with session_factory()() as s:
+        s.add(MyItem(account_id=account_id, item_id="unseen", title="先前在售"))
+        await s.commit()
+    remote = respx.post(url__regex=r".*xyh\.item\.list.*").mock(
+        return_value=ok({"cardList": [], "nextPage": "true"})
+    )
+    partial = await service.sync_items(account_id, max_pages=1)
+    assert partial["partial"] is True
+
+    remote.mock(return_value=ok({"changedSchema": True}))
+    rejected = await admin_client.post(f"/api/v1/goods/accounts/{account_id}/sync")
+    assert rejected.status_code == 502
+    async with session_factory()() as s:
+        assert (await s.scalar(select(MyItem).where(MyItem.item_id == "unseen"))).status == ItemStatus.ON_SALE
+
+    remote.mock(return_value=ok({"cardList": [], "nextPage": "false"}))
+    complete = await service.sync_items(account_id, max_pages=1)
+    assert "partial" not in complete
+    async with session_factory()() as s:
+        assert (await s.scalar(select(MyItem).where(MyItem.item_id == "unseen"))).status == ItemStatus.OFFLINE
+
+
+@respx.mock
+async def test_polish_daily_limit_is_a_failed_attempt_not_a_success(admin_client):
+    account_id = await make_account(admin_client)
+    async with session_factory()() as s:
+        item = MyItem(account_id=account_id, item_id="first-polish")
+        s.add(item)
+        await s.commit()
+    respx.post(url__regex=r".*idle\.item\.polish.*").mock(
+        return_value=httpx.Response(200, json={"ret": ["FAIL_BIZ::一天只能擦亮一次"], "data": {}})
+    )
+    response = await admin_client.post(f"/api/v1/goods/items/{item.id}/polish")
+    assert response.status_code == 409 and "App" in response.json()["detail"]
+    async with session_factory()() as s:
+        assert (await s.get(MyItem, item.id)).last_polished_at is None
+        audit = await s.scalar(select(AuditLog).where(AuditLog.action == "goods.polish"))
+        assert not audit.success and audit.error == "daily_limit"
+
+
+@respx.mock
+@pytest.mark.parametrize("missing_receipt", [False, True])
+async def test_publish_distinguishes_preparation_failure_from_unconfirmed_receipt(admin_client, missing_receipt):
+    account_id = await make_account(admin_client)
+    image = await admin_client.post("/api/v1/goods/uploads", files={"file": ("a.png", PNG, "image/png")})
+    created = await admin_client.post("/api/v1/goods/drafts", json={
+        "account_id": account_id, "title": "测试商品", "desc": "测试草稿",
+        "image_ids": [image.json()["id"]], "price": 99,
+    })
+    draft_id = created.json()["id"]
+    respx.post("https://stream-upload.goofish.com/api/upload.api").mock(
+        return_value=httpx.Response(200, json={"object": {"url": "https://img.alicdn.com/x.png", "pix": "80x60"}})
+    )
+    category = ok({"categoryPredictResult": {"catId": 1, "catName": "耳机"}})
+    respx.post(url__regex=r".*kgraph\.property\.recommend.*").mock(
+        return_value=category if missing_receipt else httpx.Response(502, text="upstream unavailable")
+    )
+    respx.post(url__regex=r".*local\.poi\.get.*").mock(
+        return_value=ok({"commonAddresses": [{"city": "上海", "prov": "上海", "area": "浦东", "divisionId": 1}]})
+    )
+    publish = respx.post(url__regex=r".*idleitem\.publish.*").mock(return_value=ok({}))
+    response = await admin_client.post(f"/api/v1/goods/drafts/{draft_id}/publish")
+    assert response.status_code == 502
+    draft = (await admin_client.get(f"/api/v1/goods/drafts/{draft_id}")).json()
+    if missing_receipt:
+        assert draft["status"] == "unknown" and response.headers["X-Publish-Outcome"] == "unknown"
+        retry = await admin_client.post(f"/api/v1/goods/drafts/{draft_id}/publish")
+        assert retry.status_code == 409 and publish.call_count == 1
+    else:
+        assert draft["status"] == "failed" and not publish.called
 
 
 @respx.mock
